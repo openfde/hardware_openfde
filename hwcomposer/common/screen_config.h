@@ -29,6 +29,10 @@ struct ScreenConfig {
 
 const int defaultConfigIndex = 0;
 
+// OpenFDE policy helpers shared by both HWC backends.
+int screen_config_density_for_width(int width);
+bool screen_config_density_by_width_enabled();
+
 extern int gScreenConfigCount;
 extern ScreenConfig *screenConfigs;
 
