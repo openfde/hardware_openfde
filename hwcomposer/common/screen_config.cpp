@@ -12,14 +12,16 @@
 
 #include <new>
 
+#include <cutils/properties.h>
 #include <log/log.h>
 
 // Preset resolutions offered in addition to the real one.
 static const ScreenConfig presetScreenConfigs[] = {
     {1280,720,160},
     {1920,1080,160}, // Full HD
-    {2560,1440,256},  // 2K
-    {2560,1600,256}
+    {2560,1440,256}, // 2K
+    {2560,1600,256},
+    {3840,2160,349}  // 4K
 };
 static const int presetScreenConfigCount =
     sizeof(presetScreenConfigs) / sizeof(presetScreenConfigs[0]);
@@ -27,18 +29,28 @@ static const int presetScreenConfigCount =
 ScreenConfig *screenConfigs = nullptr;
 int gScreenConfigCount = 0;
 
-static int screen_config_density_for_width(int width) {
-    if (width >= 2560) {
-        return 256;
-    } else if (width <= 1920) {
+int screen_config_density_for_width(int width) {
+    // HWC is the single source of the width -> density policy. The framework
+    // consumes the DpiX/DpiY reported by getAttribute() as its logical density
+    // input, so native resolution and presets share the same rule.
+    if (width <= 1920) {
         return 160;
+    } else if (width <= 2560) {
+        return 256;
     }
-    return 0;
+    return width / 11;
+}
+
+bool screen_config_density_by_width_enabled() {
+    return property_get_bool("persist.openfde.density_by_width", 1);
 }
 
 void screen_configs_init(int realWidth, int realHeight) {
     screen_configs_destroy();
 
+    // Slot 0 is always the native resolution selected by HWC at boot. Presets
+    // are still advertised so Settings can switch resolution temporarily;
+    // DisplayManagerService does not persist or restore that choice.
     int count = 1; // slot 0 is always the real resolution
     for (int i = 0; i < presetScreenConfigCount; i++) {
         if (presetScreenConfigs[i].Width <= realWidth &&
