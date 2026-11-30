@@ -1780,12 +1780,17 @@ Error X11Backend::getAttribute(Hwc2Display& display, hwc2_config_t config,
     char property[PROPERTY_VALUE_MAX];
     int width = disp->full_width;
     int height = disp->full_height;
-    int density = 160;
-    // config > 0 means a non-default (preset) resolution was selected,
-    // override width/height/density from the table
-    if (config > 0 && config < (hwc2_config_t)gScreenConfigCount) {
+    int density = screen_config_density_for_width(width);
+    // The shared table describes the primary display. External displays use
+    // their own physical width for the OpenFDE density policy.
+    if (!display.isPrimary()) {
+        density = screen_config_density_for_width(width);
+    } else if (config > 0 && config < (hwc2_config_t)gScreenConfigCount) {
+        // A preset resolution was selected; use its table density.
         width = screenConfigs[config].Width;
         height = screenConfigs[config].Height;
+        density = screenConfigs[config].Density;
+    } else if (config < (hwc2_config_t)gScreenConfigCount) {
         density = screenConfigs[config].Density;
     }
 
@@ -1833,9 +1838,13 @@ Error X11Backend::getAttribute(Hwc2Display& display, hwc2_config_t config,
         }
         case Attribute::DpiX:
         case Attribute::DpiY:
-            if (property_get("ro.sf.lcd_density", property, nullptr) > 0)
+            // OpenFDE density policy wins over the build-time property; the
+            // framework reads this value as its logical density input.
+            if (!screen_config_density_by_width_enabled()
+                    && property_get("ro.sf.lcd_density", property, nullptr) > 0) {
                 density = atoi(property);
-            ALOGE("X11Backend::getAttribute density: %d", density);
+            }
+            ALOGD("X11Backend::getAttribute density: %d", density);
             *outValue = density * 1000;
             return Error::None;
         default:
