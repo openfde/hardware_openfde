@@ -1983,11 +1983,18 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
     window->xcbwindow = xcb_generate_id(display->xcbconnection);
     ALOGD("xcb create window window->xcbwindow: %u", window->xcbwindow);
 
+    // Keep the X11 window at its fullscreen size across AOSP resolution
+    // switches; only the layer buffers follow display->width/height.
+    const int x11_win_width = display->x11_fullscreen_width > 0
+            ? display->x11_fullscreen_width : display->width;
+    const int x11_win_height = display->x11_fullscreen_height > 0
+            ? display->x11_fullscreen_height : display->height;
+
     xcb_create_window(display->xcbconnection,
                     win_depth,
                     window->xcbwindow,
                     display->xcbscreen->root,
-                    display->primary_x, display->primary_y, display->width, display->height, 0,
+                    display->primary_x, display->primary_y, x11_win_width, x11_win_height, 0,
                     XCB_WINDOW_CLASS_INPUT_OUTPUT,
                     win_visual,
                     value_mask, value_list);
@@ -2087,8 +2094,8 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
     memset(&size_hints, 0, sizeof(size_hints));
 
     size_hints.flags = XCB_ICCCM_SIZE_HINT_P_MIN_SIZE | XCB_ICCCM_SIZE_HINT_P_MAX_SIZE;
-    size_hints.min_width = size_hints.max_width = display->width;
-    size_hints.min_height = size_hints.max_height = display->height;
+    size_hints.min_width = size_hints.max_width = x11_win_width;
+    size_hints.min_height = size_hints.max_height = x11_win_height;
 
     if (wm_size_hints_atom != XCB_NONE) {
         xcb_change_property(display->xcbconnection,
