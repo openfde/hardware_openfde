@@ -620,17 +620,18 @@ static void fill_present_layer(struct display* disp, hwc_rect_t frame, hwc_frect
     out->src_h = sh;
 
     if (use_subsurface) {
-        double scale = disp->scale > 0 ? disp->scale : 1.0;
-        out->dst_x = (int)floor(frame.left / scale);
-        out->dst_y = (int)floor(frame.top / scale);
-        out->dst_w = (int)fmax(1, ceil((frame.right - frame.left) / scale));
-        out->dst_h = (int)fmax(1, ceil((frame.bottom - frame.top) / scale));
+        out->dst_x = (int)floor(frame.left * disp->aosp_to_x11_scale_x);
+        out->dst_y = (int)floor(frame.top * disp->aosp_to_x11_scale_y);
+        out->dst_w = (int)fmax(1, ceil((frame.right - frame.left) * disp->aosp_to_x11_scale_x));
+        out->dst_h = (int)fmax(1, ceil((frame.bottom - frame.top) * disp->aosp_to_x11_scale_y));
     } else {
         /* 非 subsurface 模式只有 client target，铺满整个窗口。 */
         out->dst_x = 0;
         out->dst_y = 0;
-        out->dst_w = disp->width;
-        out->dst_h = disp->height;
+        out->dst_w = disp->x11_fullscreen_width > 0
+                ? disp->x11_fullscreen_width : disp->width;
+        out->dst_h = disp->x11_fullscreen_height > 0
+                ? disp->x11_fullscreen_height : disp->height;
     }
 }
 
@@ -1590,7 +1591,9 @@ Error X11Backend::present(Hwc2Display& display) {
                     setBlackBackground(disp, it->second);
                 }
                 XRenderComposite(disp->x11display, PictOpSrc, it->second->backxpicture, None1, it->second->xpicture,
-                    0, 0, 0, 0, 0,0, disp->width, disp->height);
+                        0, 0, 0, 0, 0, 0,
+                        disp->x11_fullscreen_width > 0 ? disp->x11_fullscreen_width : disp->width,
+                        disp->x11_fullscreen_height > 0 ? disp->x11_fullscreen_height : disp->height);
                 if (!it->second->rects.empty()) {
                     xcb_shape_rectangles(disp->xcbconnection,
                                         XCB_SHAPE_SO_SET,
@@ -1630,6 +1633,60 @@ void X11Backend::resizeX11Windows(struct display* disp,
     if (!disp) {
         return;
     }
+
+    int x11_width = 0;
+    int x11_height = 0;
+    for (auto& entry : windows) {
+        struct window* window = entry.second;
+        if (!window || !window->xcbwindow) {
+            continue;
+        }
+        Window root_return;
+        int x_return = 0;
+        int y_return = 0;
+        unsigned int width_return = 0;
+        unsigned int height_return = 0;
+        unsigned int border_width_return = 0;
+        unsigned int depth_return = 0;
+        if (XGetGeometry(disp->x11display, window->xcbwindow,
+                         &root_return, &x_return, &y_return,
+                         &width_return, &height_return,
+                         &border_width_return, &depth_return)
+                && width_return > 0 && height_return > 0) {
+            x11_width = width_return;
+            x11_height = height_return;
+            break;
+        }
+    }
+
+    // RandR geometry is the authoritative fullscreen size when no window
+    // geometry is available or the WM still reports the pre-fullscreen size.
+    if (x11_width <= 0 || x11_height <= 0
+            || (x11_width == target_width && x11_height == target_height)) {
+        x11_width = disp->full_width;
+        x11_height = disp->full_height;
+    }
+    if (x11_width <= 0) {
+        x11_width = target_width;
+    }
+    if (x11_height <= 0) {
+        x11_height = target_height;
+    }
+
+    disp->x11_fullscreen_width = x11_width;
+    disp->x11_fullscreen_height = x11_height;
+    disp->aosp_to_x11_scale_x =
+            target_width > 0 ? static_cast<double>(x11_width) / target_width : 1.0;
+    disp->aosp_to_x11_scale_y =
+            target_height > 0 ? static_cast<double>(x11_height) / target_height : 1.0;
+    disp->x11_to_aosp_scale_x =
+            x11_width > 0 ? static_cast<double>(target_width) / x11_width : 1.0;
+    disp->x11_to_aosp_scale_y =
+            x11_height > 0 ? static_cast<double>(target_height) / x11_height : 1.0;
+
+    ALOGI("resizeX11Windows: AOSP=%dx%d X11-fullscreen=%dx%d matrix=(%.6fx,%.6fy)",
+          target_width, target_height, x11_width, x11_height,
+          disp->aosp_to_x11_scale_x, disp->aosp_to_x11_scale_y);
 
     struct window_snapshot {
         std::string key;
@@ -1721,8 +1778,6 @@ Error X11Backend::setActiveConfig(Hwc2Display& display, hwc2_config_t config) {
     disp->active_config = config;
     disp->width = target_width;
     disp->height = target_height;
-    disp->full_width = target_width;
-    disp->full_height = target_height;
     // primary_x/primary_y is the physical monitor's offset in the X11 virtual
     // desktop (queried from RandR by get_monitor_info() in create_display(),
     // e.g. (1920,0) when the primary monitor is on the right). It describes

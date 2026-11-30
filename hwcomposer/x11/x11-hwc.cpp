@@ -787,10 +787,8 @@ void on_button_release(void *data, xcb_button_release_event_t *xcb_button_event)
                 // 光标就会偏离按下标题栏的那一点。
                 int x = xcb_button_event->event_x;
                 int y = xcb_button_event->event_y;
-                if (display->scale != 1) {
-                    x = int(x * display->scale);
-                    y = int(y * display->scale);
-                }
+                x = int(x * display->x11_to_aosp_scale_x);
+                y = int(y * display->x11_to_aosp_scale_y);
                 int android_abs_x = x;
                 const int currentDisplayId = property_get_int32("fde.last_display_id", 0);
                 if (last_display_id != currentDisplayId) {
@@ -860,10 +858,8 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
     }
     g_last_motion_display = display->display_type;
 
-    if (display->scale != 1) {
-        x = int(x * display->scale);
-        y = int(y * display->scale);
-    }
+    x = int(x * display->x11_to_aosp_scale_x);
+    y = int(y * display->x11_to_aosp_scale_y);
     struct timespec rt;
     if (clock_gettime(CLOCK_MONOTONIC, &rt) == -1) {
         ALOGE("%s:%d error in touch clock_gettime: %s",
@@ -1083,10 +1079,8 @@ void update_spot_location(xcb_xim_t *im, xcb_xic_t ic, xcb_point_t spot) {
  {
      struct display* display = (struct display*)data;
 
-     if (display->scale != 1) {
-         x = int(x * display->scale);
-         y = int(y * display->scale);
-     }
+     x = int(x * display->x11_to_aosp_scale_x);
+     y = int(y * display->x11_to_aosp_scale_y);
 
      int slot = sim_get_touch_id(display, id);
      if (slot < 0) return;
@@ -1104,10 +1098,8 @@ void update_spot_location(xcb_xim_t *im, xcb_xic_t ic, xcb_point_t spot) {
  {
     struct display* display = (struct display*)data;
 
-    if (display->scale != 1) {
-     x = int(x * display->scale);
-     y = int(y * display->scale);
-    }
+    x = int(x * display->x11_to_aosp_scale_x);
+    y = int(y * display->x11_to_aosp_scale_y);
 
     int slot = sim_get_touch_id(display, id);
     if (slot < 0) return;
@@ -2057,6 +2049,21 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
         // 用透明填充backpixmap
     XRenderColor transparent_color = {0, 0, 0, 0};  // RGBA all zero for transparent
     XRenderFillRectangle(display->x11display, PictOpSrc, window->backxpicture, &transparent_color, 0, 0, display->width, display->height);
+    XTransform fullscreen_transform;
+    fullscreen_transform.matrix[0][0] =
+            XDoubleToFixed(display->x11_to_aosp_scale_x);
+    fullscreen_transform.matrix[0][1] = XDoubleToFixed(0.0);
+    fullscreen_transform.matrix[0][2] = XDoubleToFixed(0.0);
+    fullscreen_transform.matrix[1][0] = XDoubleToFixed(0.0);
+    fullscreen_transform.matrix[1][1] =
+            XDoubleToFixed(display->x11_to_aosp_scale_y);
+    fullscreen_transform.matrix[1][2] = XDoubleToFixed(0.0);
+    fullscreen_transform.matrix[2][0] = XDoubleToFixed(0.0);
+    fullscreen_transform.matrix[2][1] = XDoubleToFixed(0.0);
+    fullscreen_transform.matrix[2][2] = XDoubleToFixed(1.0);
+    XRenderSetPictureTransform(display->x11display,
+                               window->backxpicture,
+                               &fullscreen_transform);
 
     window->xcbgc = xcb_generate_id(display->xcbconnection);
     xcb_create_gc(display->xcbconnection,window->xcbgc, window->xcbwindow, 0, NULL);

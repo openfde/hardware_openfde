@@ -202,6 +202,14 @@ struct display {
     int height;
     int full_width;
     int full_height;
+    // Forward maps Android/AOSP coordinates to the X11 fullscreen window.
+    // Reverse maps X11 input coordinates back to Android/AOSP.
+    int x11_fullscreen_width = 0;
+    int x11_fullscreen_height = 0;
+    double aosp_to_x11_scale_x = 1.0;
+    double aosp_to_x11_scale_y = 1.0;
+    double x11_to_aosp_scale_x = 1.0;
+    double x11_to_aosp_scale_y = 1.0;
     int refresh;
     uint32_t active_config;
     uint32_t *formats;
