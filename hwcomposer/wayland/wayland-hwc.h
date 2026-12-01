@@ -189,8 +189,21 @@ struct display {
 
     int width;
     int height;
+    // full_*: real physical resolution of the output (never changed by a
+    // resolution switch). width/height: size of the fullscreen surface in
+    // Wayland surface coordinates (full_* / scale; no virtual resolution).
+    // aosp_*: the active AOSP resolution, stretched to the surface via the
+    // viewport. aosp_to_wl_* maps AOSP pixels to surface coordinates and
+    // wl_to_aosp_* maps input coordinates back; both are 1/scale and scale
+    // when the AOSP resolution equals the physical one.
     int full_width;
     int full_height;
+    int aosp_width = 0;
+    int aosp_height = 0;
+    double aosp_to_wl_scale_x = 1.0;
+    double aosp_to_wl_scale_y = 1.0;
+    double wl_to_aosp_scale_x = 1.0;
+    double wl_to_aosp_scale_y = 1.0;
     int refresh;
     uint32_t *formats;
     int formats_count;
@@ -358,6 +371,27 @@ create_shm_wl_buffer(struct display *display, struct buffer *buffer,
 
 void
 snapshot_inactive_app_window(struct display *display, struct window *window);
+
+// Recomputes the AOSP<->surface scale factors from the physical size, the
+// compositor scale and the active AOSP resolution.
+static inline void
+wl_update_scale(struct display *display)
+{
+    const double scale = display->scale > 0 ? display->scale : 1.0;
+    const int aosp_w = display->aosp_width > 0 ? display->aosp_width : display->full_width;
+    const int aosp_h = display->aosp_height > 0 ? display->aosp_height : display->full_height;
+    if (aosp_w <= 0 || aosp_h <= 0 || display->full_width <= 0 || display->full_height <= 0) {
+        display->aosp_to_wl_scale_x = display->aosp_to_wl_scale_y = 1.0 / scale;
+        display->wl_to_aosp_scale_x = display->wl_to_aosp_scale_y = scale;
+        return;
+    }
+    const double surface_w = display->full_width / scale;
+    const double surface_h = display->full_height / scale;
+    display->aosp_to_wl_scale_x = surface_w / aosp_w;
+    display->aosp_to_wl_scale_y = surface_h / aosp_h;
+    display->wl_to_aosp_scale_x = aosp_w / surface_w;
+    display->wl_to_aosp_scale_y = aosp_h / surface_h;
+}
 
 struct display *
 create_display(const char* gralloc,int target);

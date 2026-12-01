@@ -148,8 +148,8 @@ class WaylandBackend : public Hwc2Backend {
 static void setupViewportDestination(wp_viewport* viewport, hwc_rect_t frame,
                                      struct display* display) {
     wp_viewport_set_destination(viewport,
-            fmax(1, ceil((frame.right - frame.left) / display->scale)),
-            fmax(1, ceil((frame.bottom - frame.top) / display->scale)));
+            fmax(1, ceil((frame.right - frame.left) * display->aosp_to_wl_scale_x)),
+            fmax(1, ceil((frame.bottom - frame.top) * display->aosp_to_wl_scale_y)));
 }
 
 void WaylandBackend::eraseCursorLayerBuffer(buffer_handle_t handle) {
@@ -401,6 +401,7 @@ struct wl_surface* WaylandBackend::getSurface(hwc_rect_t frame, hwc_frect_t crop
 
             mDisplay->width = (int)(mDisplay->full_width / mDisplay->scale);
             mDisplay->height = (int)(mDisplay->full_height / mDisplay->scale);
+            wl_update_scale(mDisplay);
 
             if (window->bg_viewport) {
                 wl_surface_attach(window->bg_surface, window->bg_buffer, 0, 0);
@@ -463,8 +464,8 @@ struct wl_surface* WaylandBackend::getSurface(hwc_rect_t frame, hwc_frect_t crop
     }
 
     wl_subsurface_set_position(window->subsurfaces[window->lastLayer],
-                               floor(frame.left / mDisplay->scale),
-                               floor(frame.top / mDisplay->scale));
+                               floor(frame.left * mDisplay->aosp_to_wl_scale_x),
+                               floor(frame.top * mDisplay->aosp_to_wl_scale_y));
 
     mDisplay->layers[window->surfaces[window->lastLayer]] = {
         .x = frame.left,
@@ -918,8 +919,8 @@ Error WaylandBackend::present(Hwc2Display& display) {
                 close(fence);
             }
             presentOne(display.clientTarget(), display.clientTargetExt(),
-                       {0, 0, mDisplay->full_width, mDisplay->full_height},
-                       {0.0f, 0.0f, (float)mDisplay->full_width, (float)mDisplay->full_height},
+                       {0, 0, mDisplay->aosp_width, mDisplay->aosp_height},
+                       {0.0f, 0.0f, (float)mDisplay->aosp_width, (float)mDisplay->aosp_height},
                        Transform::None, "", display.takeClientTargetAcquireFence());
             continue;
         }
@@ -939,8 +940,8 @@ Error WaylandBackend::present(Hwc2Display& display) {
         // In non-subsurface mode only the client target is shown, as the
         // topmost layer, same as the former HWC1 framebuffer target
         presentOne(display.clientTarget(), display.clientTargetExt(),
-                   {0, 0, mDisplay->full_width, mDisplay->full_height},
-                   {0.0f, 0.0f, (float)mDisplay->full_width, (float)mDisplay->full_height},
+                   {0, 0, mDisplay->aosp_width, mDisplay->aosp_height},
+                   {0.0f, 0.0f, (float)mDisplay->aosp_width, (float)mDisplay->aosp_height},
                    Transform::None, "", display.takeClientTargetAcquireFence());
     }
 
@@ -997,16 +998,19 @@ Error WaylandBackend::setActiveConfig(Hwc2Display& /*display*/, hwc2_config_t co
         return Error::None;
     }
 
-    mDisplay->full_width = target_width;
-    mDisplay->full_height = target_height;
+    // full_* stays the physical resolution; the AOSP target is stretched to
+    // the fullscreen surface through the viewport.
+    mDisplay->aosp_width = target_width;
+    mDisplay->aosp_height = target_height;
     mDisplay->geo_changed = true;
-    mDisplay->width = target_width;
-    mDisplay->height = target_height;
+    mDisplay->width = (int)(mDisplay->full_width / mDisplay->scale);
+    mDisplay->height = (int)(mDisplay->full_height / mDisplay->scale);
+    wl_update_scale(mDisplay);
     mDisplay->primary_x = 0;
     mDisplay->primary_y = 0;
     {
         std::scoped_lock lock(mDisplay->windowsMutex);
-        resizeWindows(target_width, target_height);
+        resizeWindows(mDisplay->width, mDisplay->height);
     }
 
     screen_config_publish_active_size(target_width, target_height);

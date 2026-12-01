@@ -608,6 +608,7 @@ static void fractional_scale_handle_preferred_scale(void *data, struct wp_fracti
     if(display->scale != scale){
         display->scale = scale;
         display->locally_calculated_scale = scale;
+        wl_update_scale(display);
         ALOGW("fractional_scale_handle_preferred_scale display->scale: %f", display->scale);
         display->preferred_scale = true;
     }
@@ -919,10 +920,8 @@ pointer_handle_motion(void *data, struct wl_pointer *,
         return;
     x = wl_fixed_to_int(sx);
     y = wl_fixed_to_int(sy);
-    if (display->scale != 1) {
-        x = int(x * display->scale);
-        y = int(y * display->scale);
-    }
+    x = int(x * display->wl_to_aosp_scale_x);
+    y = int(y * display->wl_to_aosp_scale_y);
     x += display->layers[display->pointer_surface].x;
     y += display->layers[display->pointer_surface].y;
 
@@ -1215,10 +1214,8 @@ touch_handle_down(void *data, struct wl_touch *,
     }
     x = wl_fixed_to_int(x_w);
     y = wl_fixed_to_int(y_w);
-    if (display->scale != 1) {
-        x = int(x * display->scale);
-        y = int(y * display->scale);
-    }
+    x = int(x * display->wl_to_aosp_scale_x);
+    y = int(y * display->wl_to_aosp_scale_y);
     x += display->layers[surface].x;
     y += display->layers[surface].y;
 
@@ -1265,10 +1262,8 @@ touch_handle_motion(void *data, struct wl_touch *,
     }
     x = wl_fixed_to_int(x_w);
     y = wl_fixed_to_int(y_w);
-    if (display->scale != 1) {
-        x = int(x * display->scale);
-        y = int(y * display->scale);
-    }
+    x = int(x * display->wl_to_aosp_scale_x);
+    y = int(y * display->wl_to_aosp_scale_y);
     x += display->layers[display->touch_surfaces[id]].x;
     y += display->layers[display->touch_surfaces[id]].y;
 
@@ -2005,10 +2000,8 @@ tablet_tool_motion(void *data, struct zwp_tablet_tool_v2 *,
     }
     x = wl_fixed_to_int(x_w);
     y = wl_fixed_to_int(y_w);
-    if (display->scale != 1) {
-        x = int(x * display->scale);
-        y = int(y * display->scale);
-    }
+    x = int(x * display->wl_to_aosp_scale_x);
+    y = int(y * display->wl_to_aosp_scale_y);
     x += display->layers[display->tablet_surface].x;
     y += display->layers[display->tablet_surface].y;
 
@@ -2448,6 +2441,9 @@ create_display(const char *gralloc, int target)
     }
 
     ALOGW("display->full_width: %d, display->full_height: %d", display->full_width, display->full_height);
+    display->aosp_width = display->full_width;
+    display->aosp_height = display->full_height;
+    wl_update_scale(display);
 
     // HWC 1.4: build the screen configuration table and remember which slot
     // matches the real resolution. The table is process-global, so only the
