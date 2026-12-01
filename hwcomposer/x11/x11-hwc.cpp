@@ -1258,9 +1258,8 @@ static void x11_apply_window_scale(struct display *display, struct window *windo
     t.matrix[1][1] = XDoubleToFixed(display->x11_to_aosp_scale_y);
     t.matrix[2][2] = XDoubleToFixed(1.0);
     XRenderSetPictureTransform(display->x11display, window->backxpicture, &t);
-    // Smooth the upscale; the default "nearest" filter looks blocky.
-    XRenderSetPictureFilter(display->x11display, window->backxpicture,
-                            FilterBilinear, NULL, 0);
+    x11_set_scale_filter(display->x11display, window->backxpicture,
+                         display->x11_to_aosp_scale_x, display->x11_to_aosp_scale_y);
 }
 
 static void x11_apply_size_hints(struct display *display, struct window *window)

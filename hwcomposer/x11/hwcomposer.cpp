@@ -1026,7 +1026,8 @@ int X11Backend::adjustWindowGeo(struct display* disp, hwc_rect_t frame, hwc_frec
         scale_transform.matrix[2][1] = XDoubleToFixed(0.0);
         scale_transform.matrix[2][2] = XDoubleToFixed(1.0);
         XRenderSetPictureTransform(disp->x11display, buf->xpicture, &scale_transform);
-        XRenderSetPictureFilter(disp->x11display, buf->xpicture, FilterBilinear, NULL, 0);
+        x11_set_scale_filter(disp->x11display, buf->xpicture,
+                             (double)src_width / dst_width, (double)src_height / dst_height);
     }else {
         // Reset to identity transform when no scaling is needed
         XTransform identity_transform;
@@ -1511,8 +1512,8 @@ Error X11Backend::present(Hwc2Display& display) {
                 stretch.matrix[1][1] = XDoubleToFixed(disp->x11_to_aosp_scale_y);
                 stretch.matrix[2][2] = XDoubleToFixed(1.0);
                 XRenderSetPictureTransform(disp->x11display, buf->xpicture, &stretch);
-                // Smooth the upscale; the default "nearest" filter looks blocky.
-                XRenderSetPictureFilter(disp->x11display, buf->xpicture, FilterBilinear, NULL, 0);
+                x11_set_scale_filter(disp->x11display, buf->xpicture,
+                                     disp->x11_to_aosp_scale_x, disp->x11_to_aosp_scale_y);
             }
             XRenderComposite(disp->x11display, PictOpOver, buf->xpicture, None1, window->xpicture,
                              0, 0, 0, 0, 0, 0, dstW, dstH);
