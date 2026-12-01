@@ -1134,6 +1134,12 @@ Error X11Backend::present(Hwc2Display& display) {
     }
 
     std::scoped_lock lock(disp->windowsMutex);
+    if (disp->window_scale_dirty.exchange(false)) {
+        for (auto& w : windows) {
+            if (w.second && w.second->backxpicture)
+                x11_apply_window_scale(disp, w.second);
+        }
+    }
     if (active_apps == "none") {
         // Clear all open windows
         for (auto it = windows.begin(); it != windows.end(); it++) {
