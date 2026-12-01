@@ -1247,6 +1247,34 @@ static void toggle_fullscreen_windowed(xcb_connection_t *conn, xcb_window_t wind
     xcb_flush(conn);
 }
 
+// Stretches the AOSP-sized back buffer to the fullscreen window and pins the
+// window size hints to the fullscreen size. Must be re-applied whenever the
+// AOSP resolution or the monitor's virtual size changes.
+static void x11_apply_window_scale(struct display *display, struct window *window)
+{
+    XTransform t;
+    memset(&t, 0, sizeof(t));
+    t.matrix[0][0] = XDoubleToFixed(display->x11_to_aosp_scale_x);
+    t.matrix[1][1] = XDoubleToFixed(display->x11_to_aosp_scale_y);
+    t.matrix[2][2] = XDoubleToFixed(1.0);
+    XRenderSetPictureTransform(display->x11display, window->backxpicture, &t);
+    // Smooth the upscale; the default "nearest" filter looks blocky.
+    XRenderSetPictureFilter(display->x11display, window->backxpicture,
+                            FilterBilinear, NULL, 0);
+}
+
+static void x11_apply_size_hints(struct display *display, struct window *window)
+{
+    xcb_size_hints_t hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.flags = XCB_ICCCM_SIZE_HINT_P_MIN_SIZE | XCB_ICCCM_SIZE_HINT_P_MAX_SIZE;
+    hints.min_width = hints.max_width = display->virtual_width;
+    hints.min_height = hints.max_height = display->virtual_height;
+    xcb_change_property(display->xcbconnection, XCB_PROP_MODE_REPLACE,
+                        window->xcbwindow, XCB_ATOM_WM_NORMAL_HINTS,
+                        XCB_ATOM_WM_SIZE_HINTS, 32, sizeof(hints) / 4, &hints);
+}
+
 static void handle_screen_change(struct display *display)
 {
     // Let the backend react to monitor topology changes (e.g. auto-close the
@@ -1287,6 +1315,11 @@ static void handle_screen_change(struct display *display)
             struct window *win = pair.second;
             if (!win || !win->isActive || !win->xcbwindow)
                 continue;
+
+            // 虚拟分辨率可能变了(X11 分数缩放):更新尺寸提示和缩放矩阵
+            x11_apply_size_hints(display, win);
+            if (win->backxpicture)
+                x11_apply_window_scale(display, win);
 
             // 移动窗口到新位置
             uint32_t values[] = {
@@ -2060,24 +2093,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
         // 用透明填充backpixmap
     XRenderColor transparent_color = {0, 0, 0, 0};  // RGBA all zero for transparent
     XRenderFillRectangle(display->x11display, PictOpSrc, window->backxpicture, &transparent_color, 0, 0, display->width, display->height);
-    XTransform fullscreen_transform;
-    fullscreen_transform.matrix[0][0] =
-            XDoubleToFixed(display->x11_to_aosp_scale_x);
-    fullscreen_transform.matrix[0][1] = XDoubleToFixed(0.0);
-    fullscreen_transform.matrix[0][2] = XDoubleToFixed(0.0);
-    fullscreen_transform.matrix[1][0] = XDoubleToFixed(0.0);
-    fullscreen_transform.matrix[1][1] =
-            XDoubleToFixed(display->x11_to_aosp_scale_y);
-    fullscreen_transform.matrix[1][2] = XDoubleToFixed(0.0);
-    fullscreen_transform.matrix[2][0] = XDoubleToFixed(0.0);
-    fullscreen_transform.matrix[2][1] = XDoubleToFixed(0.0);
-    fullscreen_transform.matrix[2][2] = XDoubleToFixed(1.0);
-    XRenderSetPictureTransform(display->x11display,
-                               window->backxpicture,
-                               &fullscreen_transform);
-    // Smooth the upscale; the default "nearest" filter looks blocky.
-    XRenderSetPictureFilter(display->x11display, window->backxpicture,
-                            FilterBilinear, NULL, 0);
+    x11_apply_window_scale(display, window);
 
     window->xcbgc = xcb_generate_id(display->xcbconnection);
     xcb_create_gc(display->xcbconnection,window->xcbgc, window->xcbwindow, 0, NULL);

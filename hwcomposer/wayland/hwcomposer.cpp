@@ -388,8 +388,12 @@ struct wl_surface* WaylandBackend::getSurface(hwc_rect_t frame, hwc_frect_t crop
         mDisplay->layers[window->surface] = {
             .x = frame.left,
             .y = frame.top };
-        if ((!multi && mDisplay->scale != 1 && mDisplay->viewporter && !window->viewport) ||
-            mDisplay->preferred_scale) {
+        // The AOSP resolution may differ from the physical one, in which case
+        // the viewport stretches it to the fullscreen surface even at scale 1.
+        const bool needViewport = mDisplay->viewporter &&
+                (mDisplay->scale != 1 || mDisplay->aosp_to_wl_scale_x != 1.0 ||
+                 mDisplay->aosp_to_wl_scale_y != 1.0);
+        if ((needViewport && !window->viewport) || mDisplay->preferred_scale) {
             if (mDisplay->preferred_scale) {
                 mDisplay->preferred_scale = false;
             }
@@ -417,6 +421,9 @@ struct wl_surface* WaylandBackend::getSurface(hwc_rect_t frame, hwc_frect_t crop
             } else {
                 xdg_toplevel_set_fullscreen(window->xdg_toplevel, NULL);
             }
+        } else if (window->viewport) {
+            // Keep the stretch current after a resolution switch.
+            setupViewportDestination(window->viewport, frame, mDisplay);
         }
         return window->surface;
     }
