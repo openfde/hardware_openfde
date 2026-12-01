@@ -1250,7 +1250,7 @@ static void toggle_fullscreen_windowed(xcb_connection_t *conn, xcb_window_t wind
 // Stretches the AOSP-sized back buffer to the fullscreen window and pins the
 // window size hints to the fullscreen size. Must be re-applied whenever the
 // AOSP resolution or the monitor's virtual size changes.
-static void x11_apply_window_scale(struct display *display, struct window *window)
+void x11_apply_window_scale(struct display *display, struct window *window)
 {
     XTransform t;
     memset(&t, 0, sizeof(t));
@@ -1317,8 +1317,6 @@ static void handle_screen_change(struct display *display)
 
             // 虚拟分辨率可能变了(X11 分数缩放):更新尺寸提示和缩放矩阵
             x11_apply_size_hints(display, win);
-            if (win->backxpicture)
-                x11_apply_window_scale(display, win);
 
             // 移动窗口到新位置
             uint32_t values[] = {
@@ -1338,6 +1336,7 @@ static void handle_screen_change(struct display *display)
     }
 
     xcb_flush(display->xcbconnection);
+    display->window_scale_dirty = true;
 
     // 运行时 X11 两屏左右对调后,重新发布外部屏相对主屏的位置。
     // framework 侧监听该 property 变化并重排 Android DisplayTopology,

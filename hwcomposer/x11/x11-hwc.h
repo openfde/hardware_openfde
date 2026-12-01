@@ -37,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <stdbool.h>
@@ -223,6 +224,9 @@ struct display {
     int formats_count;
     std::map<uint32_t, std::vector<uint64_t>> modifiers;
     bool geo_changed;
+    // Set by the X event thread after a RandR change; present() then reapplies
+    // the Xlib scale transforms, since Xlib is only used from the present thread.
+    std::atomic<bool> window_scale_dirty{false};
     std::map<buffer_handle_t, struct buffer *> buffer_map;
     std::array<uint8_t, 239> keysDown;
 
@@ -406,6 +410,8 @@ x11_set_scale_filter(Display *dpy, Picture pic, double sx, double sy)
         params[2 + i] = XDoubleToFixed(1.0 / (nx * ny));
     XRenderSetPictureFilter(dpy, pic, "convolution", params, 2 + nx * ny);
 }
+
+void x11_apply_window_scale(struct display *display, struct window *window);
 
 // Recomputes the AOSP<->X11 scale factors between an AOSP display of
 // aosp_w x aosp_h and the fullscreen window (the virtual monitor size,
