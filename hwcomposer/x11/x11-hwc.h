@@ -372,43 +372,13 @@ struct window {
 // The HWC 1.4 screen-configuration table (ScreenConfig / screenConfigs /
 // gScreenConfigCount / screen_configs_* ) lives in ../common/screen_config.h.
 
-// Picks the XRender filter for a picture whose transform scales dest->source
-// by (sx, sy) (source size / destination size). Upscaling uses bilinear;
-// downscaling uses a box-average convolution kernel covering the source
-// pixels under each destination pixel, since bilinear skips source pixels and
-// aliases text and thin lines.
+// Uses bilinear for every AOSP<->window stretch. Convolution filters are
+// evaluated on the CPU by the X server and make the system stutter, so
+// downscaling intentionally does not switch to them.
 static inline void
-x11_set_scale_filter(Display *dpy, Picture pic, double sx, double sy)
+x11_set_scale_filter(Display *dpy, Picture pic, double, double)
 {
-    static int convolution_ok = -1;
-    if (sx <= 1.0 && sy <= 1.0) {
-        XRenderSetPictureFilter(dpy, pic, FilterBilinear, NULL, 0);
-        return;
-    }
-    if (convolution_ok < 0) {
-        convolution_ok = 0;
-        XFilters *f = XRenderQueryFilters(dpy, DefaultRootWindow(dpy));
-        if (f) {
-            for (int i = 0; i < f->nfilter; i++)
-                if (strcmp(f->filter[i], "convolution") == 0) convolution_ok = 1;
-            // filter/alias point into the same allocation as the struct
-            XFree(f);
-        }
-    }
-    if (!convolution_ok) {
-        XRenderSetPictureFilter(dpy, pic, FilterBilinear, NULL, 0);
-        return;
-    }
-    int nx = sx > 1.0 ? (int)ceil(sx) : 1;
-    int ny = sy > 1.0 ? (int)ceil(sy) : 1;
-    if (nx > 4) nx = 4;
-    if (ny > 4) ny = 4;
-    XFixed params[2 + 16];
-    params[0] = XDoubleToFixed(nx);
-    params[1] = XDoubleToFixed(ny);
-    for (int i = 0; i < nx * ny; i++)
-        params[2 + i] = XDoubleToFixed(1.0 / (nx * ny));
-    XRenderSetPictureFilter(dpy, pic, "convolution", params, 2 + nx * ny);
+    XRenderSetPictureFilter(dpy, pic, FilterBilinear, NULL, 0);
 }
 
 void x11_apply_window_scale(struct display *display, struct window *window);
