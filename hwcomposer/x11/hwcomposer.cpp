@@ -628,10 +628,10 @@ static void fill_present_layer(struct display* disp, hwc_rect_t frame, hwc_frect
         /* 非 subsurface 模式只有 client target，铺满整个窗口。 */
         out->dst_x = 0;
         out->dst_y = 0;
-        out->dst_w = disp->x11_fullscreen_width > 0
-                ? disp->x11_fullscreen_width : disp->width;
-        out->dst_h = disp->x11_fullscreen_height > 0
-                ? disp->x11_fullscreen_height : disp->height;
+        out->dst_w = disp->virtual_width > 0
+                ? disp->virtual_width : disp->width;
+        out->dst_h = disp->virtual_height > 0
+                ? disp->virtual_height : disp->height;
     }
 }
 
@@ -1502,8 +1502,8 @@ Error X11Backend::present(Hwc2Display& display) {
         	    adjustWindowGeo(disp, frame, crop, transform, buf, window, mUseSubsurface);
         }else {
             // Stretch the AOSP-sized buffer to the X11 fullscreen window
-            const int dstW = disp->x11_fullscreen_width > 0 ? disp->x11_fullscreen_width : disp->width;
-            const int dstH = disp->x11_fullscreen_height > 0 ? disp->x11_fullscreen_height : disp->height;
+            const int dstW = disp->virtual_width > 0 ? disp->virtual_width : disp->width;
+            const int dstH = disp->virtual_height > 0 ? disp->virtual_height : disp->height;
             if (transform == Transform::None) {
                 XTransform stretch;
                 memset(&stretch, 0, sizeof(stretch));
@@ -1606,8 +1606,8 @@ Error X11Backend::present(Hwc2Display& display) {
                 }
                 XRenderComposite(disp->x11display, PictOpSrc, it->second->backxpicture, None1, it->second->xpicture,
                         0, 0, 0, 0, 0, 0,
-                        disp->x11_fullscreen_width > 0 ? disp->x11_fullscreen_width : disp->width,
-                        disp->x11_fullscreen_height > 0 ? disp->x11_fullscreen_height : disp->height);
+                        disp->virtual_width > 0 ? disp->virtual_width : disp->width,
+                        disp->virtual_height > 0 ? disp->virtual_height : disp->height);
                 if (!it->second->rects.empty()) {
                     xcb_shape_rectangles(disp->xcbconnection,
                                         XCB_SHAPE_SO_SET,
@@ -1652,8 +1652,8 @@ void X11Backend::resizeX11Windows(struct display* disp,
     // (RandR CRTC, which is larger than the physical size under X11 fractional
     // scaling); AOSP renders at target size and is stretched to it.
     x11_update_scale(disp, target_width, target_height);
-    const int x11_width = disp->x11_fullscreen_width;
-    const int x11_height = disp->x11_fullscreen_height;
+    const int x11_width = disp->virtual_width;
+    const int x11_height = disp->virtual_height;
 
     ALOGI("resizeX11Windows: AOSP=%dx%d X11-fullscreen=%dx%d matrix=(%.6fx,%.6fy)",
           target_width, target_height, x11_width, x11_height,

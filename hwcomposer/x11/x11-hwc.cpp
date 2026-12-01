@@ -1292,8 +1292,8 @@ static void handle_screen_change(struct display *display)
             uint32_t values[] = {
                 (uint32_t)display->primary_x,
                 (uint32_t)display->primary_y,
-                (uint32_t)display->x11_fullscreen_width,
-                (uint32_t)display->x11_fullscreen_height
+                (uint32_t)display->virtual_width,
+                (uint32_t)display->virtual_height
             };
             xcb_configure_window(display->xcbconnection, win->xcbwindow,
                                  XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
@@ -1986,13 +1986,13 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
 
     // Keep the X11 window at its fullscreen size across AOSP resolution
     // switches; only the layer buffers follow display->width/height.
-    if (display->x11_fullscreen_width <= 0 && display->width > 0 && display->height > 0) {
+    if (display->width > 0 && display->height > 0) {
         x11_update_scale(display, display->width, display->height);
     }
-    const int x11_win_width = display->x11_fullscreen_width > 0
-            ? display->x11_fullscreen_width : display->width;
-    const int x11_win_height = display->x11_fullscreen_height > 0
-            ? display->x11_fullscreen_height : display->height;
+    const int x11_win_width = display->virtual_width > 0
+            ? display->virtual_width : display->width;
+    const int x11_win_height = display->virtual_height > 0
+            ? display->virtual_height : display->height;
 
     xcb_create_window(display->xcbconnection,
                     win_depth,
