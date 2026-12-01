@@ -1026,6 +1026,7 @@ int X11Backend::adjustWindowGeo(struct display* disp, hwc_rect_t frame, hwc_frec
         scale_transform.matrix[2][1] = XDoubleToFixed(0.0);
         scale_transform.matrix[2][2] = XDoubleToFixed(1.0);
         XRenderSetPictureTransform(disp->x11display, buf->xpicture, &scale_transform);
+        XRenderSetPictureFilter(disp->x11display, buf->xpicture, FilterBilinear, NULL, 0);
     }else {
         // Reset to identity transform when no scaling is needed
         XTransform identity_transform;
@@ -1510,6 +1511,8 @@ Error X11Backend::present(Hwc2Display& display) {
                 stretch.matrix[1][1] = XDoubleToFixed(disp->x11_to_aosp_scale_y);
                 stretch.matrix[2][2] = XDoubleToFixed(1.0);
                 XRenderSetPictureTransform(disp->x11display, buf->xpicture, &stretch);
+                // Smooth the upscale; the default "nearest" filter looks blocky.
+                XRenderSetPictureFilter(disp->x11display, buf->xpicture, FilterBilinear, NULL, 0);
             }
             XRenderComposite(disp->x11display, PictOpOver, buf->xpicture, None1, window->xpicture,
                              0, 0, 0, 0, 0, 0, dstW, dstH);
@@ -1744,7 +1747,9 @@ Error X11Backend::setActiveConfig(Hwc2Display& display, hwc2_config_t config) {
         return Error::BadConfig;
     }
 
-    if (config >= (hwc2_config_t)gScreenConfigCount) {
+    int target_width = 0;
+    int target_height = 0;
+    if (!screen_config_get_size(config, &target_width, &target_height)) {
         ALOGE("unsupported active config %u", (unsigned)config);
         return Error::BadConfig;
     }
@@ -1756,14 +1761,6 @@ Error X11Backend::setActiveConfig(Hwc2Display& display, hwc2_config_t config) {
     if (disp->active_config == config) {
         return Error::None;
     }
-    int target_width = 0;
-    int target_height = 0;
-    // config 0 is the real resolution, the others are deduplicated presets
-    if (screenConfigs[config].Width == 0 || screenConfigs[config].Height == 0) {
-        return Error::BadConfig;
-    }
-    target_width = screenConfigs[config].Width;
-    target_height = screenConfigs[config].Height;
     disp->geo_changed = true;
     disp->active_config = config;
     disp->width = target_width;
@@ -1787,21 +1784,7 @@ Error X11Backend::setActiveConfig(Hwc2Display& display, hwc2_config_t config) {
     ALOGI("setActiveConfig: config=%u resized windows to %dx%d",
           (unsigned)config, target_width, target_height);
 
-    // Publish the new active resolution so the input side (EventHub raw axis
-    // ranges, PointerChoreographer edge threshold) tracks the current display
-    // size. getAttribute() only updates these properties when the active
-    // config's attributes are queried, which is not guaranteed on a switch.
-    {
-        char property[PROPERTY_VALUE_MAX];
-        int prop_width = target_width;
-        int prop_height = target_height;
-        if (property_get("persist.openfde.width_padding", property, nullptr) > 0)
-            prop_width -= atoi(property);
-        if (property_get("persist.openfde.height_padding", property, nullptr) > 0)
-            prop_height -= atoi(property);
-        property_set("openfde.display_width", std::to_string(prop_width).c_str());
-        property_set("openfde.display_height", std::to_string(prop_height).c_str());
-    }
+    screen_config_publish_active_size(target_width, target_height);
 
     return Error::None;
 }
