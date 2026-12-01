@@ -1500,8 +1500,19 @@ Error X11Backend::present(Hwc2Display& display) {
         if (mUseSubsurface ) {
         	    adjustWindowGeo(disp, frame, crop, transform, buf, window, mUseSubsurface);
         }else {
-     	    XRenderComposite(disp->x11display, PictOpOver, buf->xpicture, None1, window->xpicture,
-		   	 0, 0, 0, 0, 0,0, disp->width, disp->height);
+            // Stretch the AOSP-sized buffer to the X11 fullscreen window
+            const int dstW = disp->x11_fullscreen_width > 0 ? disp->x11_fullscreen_width : disp->width;
+            const int dstH = disp->x11_fullscreen_height > 0 ? disp->x11_fullscreen_height : disp->height;
+            if (transform == Transform::None) {
+                XTransform stretch;
+                memset(&stretch, 0, sizeof(stretch));
+                stretch.matrix[0][0] = XDoubleToFixed(disp->x11_to_aosp_scale_x);
+                stretch.matrix[1][1] = XDoubleToFixed(disp->x11_to_aosp_scale_y);
+                stretch.matrix[2][2] = XDoubleToFixed(1.0);
+                XRenderSetPictureTransform(disp->x11display, buf->xpicture, &stretch);
+            }
+            XRenderComposite(disp->x11display, PictOpOver, buf->xpicture, None1, window->xpicture,
+                             0, 0, 0, 0, 0, 0, dstW, dstH);
         }
         window->last_layer_buffer = buf;
         window->lastLayer++;
@@ -1533,8 +1544,8 @@ Error X11Backend::present(Hwc2Display& display) {
                 close(fence);
             }
             presentOne(display.clientTarget(), display.clientTargetExt(),
-                       {0, 0, disp->full_width, disp->full_height},
-                       {0.0f, 0.0f, (float)disp->full_width, (float)disp->full_height},
+                       {0, 0, disp->width, disp->height},
+                       {0.0f, 0.0f, (float)disp->width, (float)disp->height},
                        Transform::None, "", display.takeClientTargetAcquireFence());
             continue;
         }
@@ -1554,8 +1565,8 @@ Error X11Backend::present(Hwc2Display& display) {
         // In non-subsurface mode only the client target is shown, as the
         // topmost layer, same as the former HWC1 framebuffer target
         presentOne(display.clientTarget(), display.clientTargetExt(),
-                   {0, 0, disp->full_width, disp->full_height},
-                   {0.0f, 0.0f, (float)disp->full_width, (float)disp->full_height},
+                   {0, 0, disp->width, disp->height},
+                   {0.0f, 0.0f, (float)disp->width, (float)disp->height},
                    Transform::None, "", display.takeClientTargetAcquireFence());
     }
 
