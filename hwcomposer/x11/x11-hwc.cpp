@@ -2080,6 +2080,9 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
     XRenderSetPictureTransform(display->x11display,
                                window->backxpicture,
                                &fullscreen_transform);
+    // Smooth the upscale; the default "nearest" filter looks blocky.
+    XRenderSetPictureFilter(display->x11display, window->backxpicture,
+                            FilterBilinear, NULL, 0);
 
     window->xcbgc = xcb_generate_id(display->xcbconnection);
     xcb_create_gc(display->xcbconnection,window->xcbgc, window->xcbwindow, 0, NULL);

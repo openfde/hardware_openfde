@@ -10,7 +10,9 @@
 
 #include "screen_config.h"
 
+#include <cstdlib>
 #include <new>
+#include <string>
 
 #include <cutils/properties.h>
 #include <log/log.h>
@@ -138,4 +140,29 @@ bool screen_config_is_active(bool isPrimary, int active_config, int config) {
         active = defaultConfigIndex;
     }
     return config == active;
+}
+
+bool screen_config_get_size(int config, int *width, int *height) {
+    if (config < 0 || config >= gScreenConfigCount || !screenConfigs) {
+        return false;
+    }
+    // config 0 is the real resolution, the others are deduplicated presets
+    if (screenConfigs[config].Width == 0 || screenConfigs[config].Height == 0) {
+        return false;
+    }
+    *width = screenConfigs[config].Width;
+    *height = screenConfigs[config].Height;
+    return true;
+}
+
+void screen_config_publish_active_size(int width, int height) {
+    // getAttribute() only updates these properties when the active config's
+    // attributes are queried, which is not guaranteed on a config switch.
+    char property[PROPERTY_VALUE_MAX];
+    if (property_get("persist.openfde.width_padding", property, nullptr) > 0)
+        width -= atoi(property);
+    if (property_get("persist.openfde.height_padding", property, nullptr) > 0)
+        height -= atoi(property);
+    property_set("openfde.display_width", std::to_string(width).c_str());
+    property_set("openfde.display_height", std::to_string(height).c_str());
 }

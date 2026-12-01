@@ -986,7 +986,9 @@ Error WaylandBackend::present(Hwc2Display& display) {
 }
 
 Error WaylandBackend::setActiveConfig(Hwc2Display& /*display*/, hwc2_config_t config) {
-    if (config >= (hwc2_config_t)gScreenConfigCount) {
+    int target_width = 0;
+    int target_height = 0;
+    if (!screen_config_get_size(config, &target_width, &target_height)) {
         ALOGE("unsupported active config %u", (unsigned)config);
         return Error::BadConfig;
     }
@@ -994,13 +996,6 @@ Error WaylandBackend::setActiveConfig(Hwc2Display& /*display*/, hwc2_config_t co
     if (mDisplay->active_config == config) {
         return Error::None;
     }
-
-    // config 0 is the real resolution, the others are deduplicated presets
-    if (screenConfigs[config].Width == 0 || screenConfigs[config].Height == 0) {
-        return Error::BadConfig;
-    }
-    int target_width = screenConfigs[config].Width;
-    int target_height = screenConfigs[config].Height;
 
     mDisplay->full_width = target_width;
     mDisplay->full_height = target_height;
@@ -1014,21 +1009,7 @@ Error WaylandBackend::setActiveConfig(Hwc2Display& /*display*/, hwc2_config_t co
         resizeWindows(target_width, target_height);
     }
 
-    // Publish the new active resolution so the input side (EventHub raw axis
-    // ranges, PointerChoreographer edge threshold) tracks the current display
-    // size. getAttribute() only updates these properties when the active
-    // config's attributes are queried, which is not guaranteed on a switch.
-    {
-        char property[PROPERTY_VALUE_MAX];
-        int prop_width = target_width;
-        int prop_height = target_height;
-        if (property_get("persist.openfde.width_padding", property, nullptr) > 0)
-            prop_width -= atoi(property);
-        if (property_get("persist.openfde.height_padding", property, nullptr) > 0)
-            prop_height -= atoi(property);
-        property_set("openfde.display_width", std::to_string(prop_width).c_str());
-        property_set("openfde.display_height", std::to_string(prop_height).c_str());
-    }
+    screen_config_publish_active_size(target_width, target_height);
 
     ALOGI("setActiveConfig: config=%u resized windows to %dx%d",
           (unsigned)config, target_width, target_height);
