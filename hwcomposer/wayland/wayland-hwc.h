@@ -190,16 +190,16 @@ struct display {
     int width;
     int height;
     // full_*: real physical resolution of the output (never changed by a
-    // resolution switch). width/height: size of the fullscreen surface in
-    // Wayland surface coordinates (full_* / scale; no virtual resolution).
-    // aosp_*: the active AOSP resolution, stretched to the surface via the
-    // viewport. aosp_to_wl_* maps AOSP pixels to surface coordinates and
-    // wl_to_aosp_* maps input coordinates back; both are 1/scale and scale
-    // when the AOSP resolution equals the physical one.
+    // resolution switch). width/height: the active AOSP resolution.
+    // surface_*: size of the fullscreen surface in Wayland surface
+    // coordinates (full_* / scale; Wayland has no virtual resolution); AOSP
+    // is stretched to it via the viewport. aosp_to_wl_* maps AOSP pixels to
+    // surface coordinates and wl_to_aosp_* maps input coordinates back; they
+    // are 1/scale and scale when AOSP equals the physical resolution.
     int full_width;
     int full_height;
-    int aosp_width = 0;
-    int aosp_height = 0;
+    int surface_width = 0;
+    int surface_height = 0;
     double aosp_to_wl_scale_x = 1.0;
     double aosp_to_wl_scale_y = 1.0;
     double wl_to_aosp_scale_x = 1.0;
@@ -378,8 +378,8 @@ static inline void
 wl_update_scale(struct display *display)
 {
     const double scale = display->scale > 0 ? display->scale : 1.0;
-    const int aosp_w = display->aosp_width > 0 ? display->aosp_width : display->full_width;
-    const int aosp_h = display->aosp_height > 0 ? display->aosp_height : display->full_height;
+    const int aosp_w = display->width > 0 ? display->width : display->full_width;
+    const int aosp_h = display->height > 0 ? display->height : display->full_height;
     if (aosp_w <= 0 || aosp_h <= 0 || display->full_width <= 0 || display->full_height <= 0) {
         display->aosp_to_wl_scale_x = display->aosp_to_wl_scale_y = 1.0 / scale;
         display->wl_to_aosp_scale_x = display->wl_to_aosp_scale_y = scale;

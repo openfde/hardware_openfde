@@ -460,8 +460,8 @@ void choose_width_height(struct display* display, int32_t hint_width, int32_t hi
         height = atoi(property);
     }
 
-    display->width = width;
-    display->height = height;
+    display->surface_width = width;
+    display->surface_height = height;
 }
 
 static void
@@ -478,7 +478,7 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
 		return;
 	}
 
-    if (!display->width || !display->height) {
+    if (!display->surface_width || !display->surface_height) {
         choose_width_height(display, width, height);
         if (!display->isMaximized)
             xdg_toplevel_unset_maximized(window->xdg_toplevel);
@@ -534,7 +534,7 @@ shell_surface_configure(void *data, struct wl_shell_surface *, uint32_t, int32_t
 		return;
 	}
 
-    if (!display->width || !display->height) {
+    if (!display->surface_width || !display->surface_height) {
         choose_width_height(display, width, height);
     }
 }
@@ -636,7 +636,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
     window->bg_surface = NULL;
     window->bg_subsurface = NULL;
 
-    bool calibrating = !display->height || !display->width;
+    bool calibrating = !display->surface_height || !display->surface_width;
 
     if (display->wm_base) {
         window->xdg_surface =
@@ -649,7 +649,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
         window->xdg_toplevel = xdg_surface_get_toplevel(window->xdg_surface);
         assert(window->xdg_toplevel);
         xdg_toplevel_add_listener(window->xdg_toplevel, &xdg_toplevel_listener, window);
-        if (display->isMaximized || !display->height || !display->width)
+        if (display->isMaximized || !display->surface_height || !display->surface_width)
             xdg_toplevel_set_maximized(window->xdg_toplevel);
         const hidl_string appID_hidl(appID);
         hidl_string appName_hidl(appID);
@@ -676,7 +676,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
 
         wl_shell_surface_add_listener(window->shell_surface, &shell_surface_listener, window);
         wl_shell_surface_set_toplevel(window->shell_surface);
-        if (display->isMaximized || !display->height || !display->width)
+        if (display->isMaximized || !display->surface_height || !display->surface_width)
             wl_shell_surface_set_maximized(window->shell_surface, display->output);
         const hidl_string appID_hidl(appID);
         hidl_string appName_hidl(appID);
@@ -707,10 +707,10 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
     if (calibrating) {
         // If we did not receive a window size from the compositor we have to fall back to using the whole output size
         // At the time of writing this happens on wlroots compositors
-        if (!display->height)
-            display->height = display->full_height / display->scale;
-        if (!display->width)
-            display->width = display->full_width / display->scale;
+        if (!display->surface_height)
+            display->surface_height = display->full_height / display->scale;
+        if (!display->surface_width)
+            display->surface_width = display->full_width / display->scale;
     }
 
     // No subsurface background for us!
@@ -748,19 +748,19 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
     if (display->viewporter) {
         window->bg_viewport = wp_viewporter_get_viewport(display->viewporter, surface);
         wp_viewport_set_source(window->bg_viewport, wl_fixed_from_int(0), wl_fixed_from_int(0), wl_fixed_from_int(1), wl_fixed_from_int(1));
-        wp_viewport_set_destination(window->bg_viewport, display->width, display->height);
-        ALOGE("create_window bg_viewport width: %d, height: %d", display->width,display->height);
+        wp_viewport_set_destination(window->bg_viewport, display->surface_width, display->surface_height);
+        ALOGE("create_window bg_viewport width: %d, height: %d", display->surface_width, display->surface_height);
     }
 
     if (display->wm_base)
-        xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->width, display->height);
+        xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->surface_width, display->surface_height);
 
     struct wl_region *region = wl_compositor_create_region(display->compositor);
     if (color.a == 0) {
         wl_surface_set_input_region(surface, region);
     }
     if (color.a == 255) {
-        wl_region_add(region, 0, 0, display->width, display->height);
+        wl_region_add(region, 0, 0, display->surface_width, display->surface_height);
         wl_surface_set_opaque_region(surface, region);
     }
     wl_region_destroy(region);
@@ -2441,8 +2441,8 @@ create_display(const char *gralloc, int target)
     }
 
     ALOGW("display->full_width: %d, display->full_height: %d", display->full_width, display->full_height);
-    display->aosp_width = display->full_width;
-    display->aosp_height = display->full_height;
+    display->width = display->full_width;
+    display->height = display->full_height;
     wl_update_scale(display);
 
     // HWC 1.4: build the screen configuration table and remember which slot
