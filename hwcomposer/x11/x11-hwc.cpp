@@ -793,7 +793,7 @@ void on_button_release(void *data, xcb_button_release_event_t *xcb_button_event)
                 const int currentDisplayId = property_get_int32("fde.last_display_id", 0);
                 if (last_display_id != currentDisplayId) {
                     if (display->display_type == HWC_DISPLAY_PRIMARY && currentDisplayId != 0) {
-                        android_abs_x = x - display->full_width;
+                        android_abs_x = x - display->width;
                     } else if (display->display_type == HWC_DISPLAY_EXTERNAL
                             && currentDisplayId == 0) {
                         android_abs_x = x + property_get_int32("openfde.display_width", 0);
@@ -916,7 +916,7 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
                 if(display->display_type == HWC_DISPLAY_PRIMARY){
                     //Android焦点在扩展屏
                     if(property_get_int32("fde.last_display_id", 0) != 0){
-                        android_abs_x = x - display->full_width;
+                        android_abs_x = x - display->width;
                     }
                 }
                 //起始屏幕是扩展屏
@@ -934,7 +934,7 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
 
         if(display->accumulated_relx != 0){
             relx = display->accumulated_relx;
-        }else if(x > 0 && display->full_width - x > 1){
+        }else if(x > 0 && display->width - x > 1){
             relx = 0;
         }else{
             if(abs(prev_relx) > 3){
@@ -945,7 +945,7 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
         }
         if(display->accumulated_rely != 0){
             rely = display->accumulated_rely;
-        }else if(y > 0 && display->full_height - y > 1){
+        }else if(y > 0 && display->height - y > 1){
             rely = 0;
         }else{
             if(abs(prev_rely) > 3){
@@ -1276,7 +1276,8 @@ static void handle_screen_change(struct display *display)
     ALOGI("After hotplug: type=%d → monitor %d, pos=(%d,%d), size=%dx%d",
           display->display_type, monitor_index,
           display->primary_x, display->primary_y,
-          display->full_width, display->full_height);
+          display->virtual_width, display->virtual_height);
+    x11_update_scale(display, display->width, display->height);
 
     // 2. 遍历属于这个 display 的所有窗口，重新定位 + 重新全屏
     std::lock_guard<std::mutex> lock(display->windowsMutex);
@@ -1291,8 +1292,8 @@ static void handle_screen_change(struct display *display)
             uint32_t values[] = {
                 (uint32_t)display->primary_x,
                 (uint32_t)display->primary_y,
-                (uint32_t)display->full_width,
-                (uint32_t)display->full_height
+                (uint32_t)display->x11_fullscreen_width,
+                (uint32_t)display->x11_fullscreen_height
             };
             xcb_configure_window(display->xcbconnection, win->xcbwindow,
                                  XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
@@ -1985,14 +1986,8 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
 
     // Keep the X11 window at its fullscreen size across AOSP resolution
     // switches; only the layer buffers follow display->width/height.
-    if (display->x11_fullscreen_width <= 0 && display->full_width > 0
-            && display->full_height > 0 && display->width > 0 && display->height > 0) {
-        display->x11_fullscreen_width = display->full_width;
-        display->x11_fullscreen_height = display->full_height;
-        display->aosp_to_x11_scale_x = (double)display->full_width / display->width;
-        display->aosp_to_x11_scale_y = (double)display->full_height / display->height;
-        display->x11_to_aosp_scale_x = (double)display->width / display->full_width;
-        display->x11_to_aosp_scale_y = (double)display->height / display->full_height;
+    if (display->x11_fullscreen_width <= 0 && display->width > 0 && display->height > 0) {
+        x11_update_scale(display, display->width, display->height);
     }
     const int x11_win_width = display->x11_fullscreen_width > 0
             ? display->x11_fullscreen_width : display->width;
@@ -2349,6 +2344,25 @@ static int get_primary_monitor_index(struct display *display)
 }
 
 
+// Physical (mode) size of a CRTC. The CRTC itself reports the logical size,
+// which differs from the mode under X11 fractional scaling.
+static bool crtc_mode_size(xcb_randr_get_screen_resources_current_reply_t *res,
+                           xcb_randr_get_crtc_info_reply_t *crtc,
+                           int *w, int *h)
+{
+    xcb_randr_mode_info_t *modes = xcb_randr_get_screen_resources_current_modes(res);
+    int n = xcb_randr_get_screen_resources_current_modes_length(res);
+    for (int i = 0; i < n; i++) {
+        if (modes[i].id != crtc->mode) continue;
+        const bool rotated = crtc->rotation &
+            (XCB_RANDR_ROTATION_ROTATE_90 | XCB_RANDR_ROTATION_ROTATE_270);
+        *w = rotated ? modes[i].height : modes[i].width;
+        *h = rotated ? modes[i].width : modes[i].height;
+        return *w > 0 && *h > 0;
+    }
+    return false;
+}
+
 // 根据 monitor_index 获取对应 Output 的几何信息
 // monitor_index: 0 = 第一个 Monitor，1 = 第二个...
 static bool get_monitor_info(struct display *display, int monitor_index)
@@ -2382,6 +2396,7 @@ static bool get_monitor_info(struct display *display, int monitor_index)
     // 收集所有有效的 CRTC（有 mode 的）
     struct {
         int x, y, width, height;
+        int phys_width, phys_height;
     } monitors[16];
     int monitor_count = 0;
 
@@ -2397,6 +2412,12 @@ static bool get_monitor_info(struct display *display, int monitor_index)
             monitors[monitor_count].y = c_info->y;
             monitors[monitor_count].width = c_info->width;
             monitors[monitor_count].height = c_info->height;
+            if (!crtc_mode_size(res_reply, c_info,
+                                &monitors[monitor_count].phys_width,
+                                &monitors[monitor_count].phys_height)) {
+                monitors[monitor_count].phys_width = c_info->width;
+                monitors[monitor_count].phys_height = c_info->height;
+            }
             monitor_count++;
         }
         free(c_info);
@@ -2430,12 +2451,15 @@ static bool get_monitor_info(struct display *display, int monitor_index)
     // 查询成功，才把真实显示器几何写回 display->
     display->primary_x   = monitors[monitor_index].x;
     display->primary_y   = monitors[monitor_index].y;
-    display->full_width  = monitors[monitor_index].width;
-    display->full_height = monitors[monitor_index].height;
+    display->full_width  = monitors[monitor_index].phys_width;
+    display->full_height = monitors[monitor_index].phys_height;
+    display->virtual_width  = monitors[monitor_index].width;
+    display->virtual_height = monitors[monitor_index].height;
 
-    ALOGI("Selected monitor %d: %dx%d @ (%d,%d)  (total monitors: %d)",
+    ALOGI("Selected monitor %d: physical %dx%d virtual %dx%d @ (%d,%d)  (total monitors: %d)",
           monitor_index,
           display->full_width, display->full_height,
+          display->virtual_width, display->virtual_height,
           display->primary_x, display->primary_y,
           monitor_count);
 
@@ -2528,6 +2552,8 @@ static bool get_primary_info(struct display *display)
     display->primary_y = 0;
     display->full_width = display->xcbscreen->width_in_pixels;
     display->full_height = display->xcbscreen->height_in_pixels;
+    display->virtual_width = display->full_width;
+    display->virtual_height = display->full_height;
 
     const xcb_query_extension_reply_t *randr_ext = xcb_get_extension_data(conn, &xcb_randr_id);
     if (!randr_ext || !randr_ext->present) {
@@ -2629,8 +2655,13 @@ static bool get_primary_info(struct display *display)
             }
 
             if (!suspicious) {
-                display->full_width = crtc_info->width;
-                display->full_height = crtc_info->height;
+                display->virtual_width = crtc_info->width;
+                display->virtual_height = crtc_info->height;
+                if (!crtc_mode_size(res_reply, crtc_info,
+                                    &display->full_width, &display->full_height)) {
+                    display->full_width = crtc_info->width;
+                    display->full_height = crtc_info->height;
+                }
                 display->primary_x = crtc_info->x;
                 display->primary_y = crtc_info->y;
 
@@ -2824,6 +2855,8 @@ create_display(const char *gralloc, int target, bool is_nvidia)
         // fallback to root window（single display or randr not available）
         display->full_width = display->xcbscreen->width_in_pixels;
         display->full_height = display->xcbscreen->height_in_pixels;
+        display->virtual_width = display->full_width;
+        display->virtual_height = display->full_height;
         display->primary_x = 0;
         display->primary_y = 0;
         ALOGI("fallback to root window size: %dx%d", display->full_width, display->full_height);

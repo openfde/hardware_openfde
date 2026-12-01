@@ -1648,34 +1648,12 @@ void X11Backend::resizeX11Windows(struct display* disp,
         return;
     }
 
-    // The X11 window stays fullscreen on the monitor, so RandR geometry is the
-    // authoritative size. A live window's geometry can still be the previous
-    // AOSP size (e.g. created under min/max size hints), so it is only a
-    // fallback.
-    int x11_width = disp->full_width;
-    int x11_height = disp->full_height;
-    if (x11_width <= 0 || x11_height <= 0) {
-        x11_width = disp->x11_fullscreen_width;
-        x11_height = disp->x11_fullscreen_height;
-    }
-
-    if (x11_width <= 0) {
-        x11_width = target_width;
-    }
-    if (x11_height <= 0) {
-        x11_height = target_height;
-    }
-
-    disp->x11_fullscreen_width = x11_width;
-    disp->x11_fullscreen_height = x11_height;
-    disp->aosp_to_x11_scale_x =
-            target_width > 0 ? static_cast<double>(x11_width) / target_width : 1.0;
-    disp->aosp_to_x11_scale_y =
-            target_height > 0 ? static_cast<double>(x11_height) / target_height : 1.0;
-    disp->x11_to_aosp_scale_x =
-            x11_width > 0 ? static_cast<double>(target_width) / x11_width : 1.0;
-    disp->x11_to_aosp_scale_y =
-            x11_height > 0 ? static_cast<double>(target_height) / x11_height : 1.0;
+    // The X11 window stays fullscreen on the monitor at its virtual size
+    // (RandR CRTC, which is larger than the physical size under X11 fractional
+    // scaling); AOSP renders at target size and is stretched to it.
+    x11_update_scale(disp, target_width, target_height);
+    const int x11_width = disp->x11_fullscreen_width;
+    const int x11_height = disp->x11_fullscreen_height;
 
     ALOGI("resizeX11Windows: AOSP=%dx%d X11-fullscreen=%dx%d matrix=(%.6fx,%.6fy)",
           target_width, target_height, x11_width, x11_height,
