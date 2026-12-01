@@ -1985,6 +1985,15 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
 
     // Keep the X11 window at its fullscreen size across AOSP resolution
     // switches; only the layer buffers follow display->width/height.
+    if (display->x11_fullscreen_width <= 0 && display->full_width > 0
+            && display->full_height > 0 && display->width > 0 && display->height > 0) {
+        display->x11_fullscreen_width = display->full_width;
+        display->x11_fullscreen_height = display->full_height;
+        display->aosp_to_x11_scale_x = (double)display->full_width / display->width;
+        display->aosp_to_x11_scale_y = (double)display->full_height / display->height;
+        display->x11_to_aosp_scale_x = (double)display->width / display->full_width;
+        display->x11_to_aosp_scale_y = (double)display->height / display->full_height;
+    }
     const int x11_win_width = display->x11_fullscreen_width > 0
             ? display->x11_fullscreen_width : display->width;
     const int x11_win_height = display->x11_fullscreen_height > 0
