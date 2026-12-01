@@ -1735,6 +1735,10 @@ Error X11Backend::setActiveConfig(Hwc2Display& display, hwc2_config_t config) {
     ALOGI("setActiveConfig: keep primary offset (%d,%d) while resizing to %dx%d",
           disp->primary_x, disp->primary_y, target_width, target_height);
 
+    // Grab is bound to the old X window; release it before taking the lock and
+    // destroying/recreating windows.
+    release_pointer_capture(disp);
+
     {
         std::scoped_lock lock(disp->windowsMutex);
         resizeX11Windows(disp, windows, target_width, target_height);

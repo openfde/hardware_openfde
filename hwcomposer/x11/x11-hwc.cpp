@@ -277,6 +277,9 @@ destroy_window(struct window *window, bool is_nvidia, bool keep)
 {
     if (is_nvidia)
         x11_hybris_release_window(window);
+    if (window && window->display) {
+        release_pointer_capture_for_window_locked(window->display, window->xcbwindow);
+    }
     if (window->backxpicture) {
         XRenderFreePicture(window->display->x11display, window->backxpicture);
         window->backxpicture = 0;
@@ -2999,6 +3002,8 @@ destroy_display(struct display *display, bool is_nvidia)
         xcb_disconnect(display->xcbconnection);
         display->xcbconnection = NULL;
     }*/
+
+    release_pointer_capture(display);
 
     if (display->x11display) {
         XCloseDisplay(display->x11display);

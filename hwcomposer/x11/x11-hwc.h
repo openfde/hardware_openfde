@@ -233,6 +233,12 @@ struct display {
     int event_root_y = 0;
     bool mouse_left_btn_pressed = false;
 
+    // OpenFDE pointer capture: the physical X pointer is confined to the
+    // target app window via xcb_grab_pointer(). Input injection and cursor
+    // rendering keep using the original X11 MotionNotify path.
+    bool pointer_captured = false;
+    xcb_window_t capture_window = XCB_NONE;
+
     // New addition: For mouse batch processing and frequency reduction
     nsecs_t last_mouse_send_time;      // Last sent time
     int accumulated_relx;              // Cumulative relative X-movement
@@ -317,6 +323,9 @@ void *event_loop_thread(void *arg);
 
 void
 destroy_display(struct display *display, bool is_nvidia);
+void release_pointer_capture(struct display *display);
+void release_pointer_capture_for_window_locked(struct display *display,
+                                               xcb_window_t window);
 int remove_title(xcb_connection_t *conn, xcb_window_t main_win);
 
 void
