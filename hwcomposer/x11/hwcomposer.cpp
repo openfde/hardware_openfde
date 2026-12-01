@@ -1634,38 +1634,17 @@ void X11Backend::resizeX11Windows(struct display* disp,
         return;
     }
 
-    int x11_width = 0;
-    int x11_height = 0;
-    for (auto& entry : windows) {
-        struct window* window = entry.second;
-        if (!window || !window->xcbwindow) {
-            continue;
-        }
-        Window root_return;
-        int x_return = 0;
-        int y_return = 0;
-        unsigned int width_return = 0;
-        unsigned int height_return = 0;
-        unsigned int border_width_return = 0;
-        unsigned int depth_return = 0;
-        if (XGetGeometry(disp->x11display, window->xcbwindow,
-                         &root_return, &x_return, &y_return,
-                         &width_return, &height_return,
-                         &border_width_return, &depth_return)
-                && width_return > 0 && height_return > 0) {
-            x11_width = width_return;
-            x11_height = height_return;
-            break;
-        }
+    // The X11 window stays fullscreen on the monitor, so RandR geometry is the
+    // authoritative size. A live window's geometry can still be the previous
+    // AOSP size (e.g. created under min/max size hints), so it is only a
+    // fallback.
+    int x11_width = disp->full_width;
+    int x11_height = disp->full_height;
+    if (x11_width <= 0 || x11_height <= 0) {
+        x11_width = disp->x11_fullscreen_width;
+        x11_height = disp->x11_fullscreen_height;
     }
 
-    // RandR geometry is the authoritative fullscreen size when no window
-    // geometry is available or the WM still reports the pre-fullscreen size.
-    if (x11_width <= 0 || x11_height <= 0
-            || (x11_width == target_width && x11_height == target_height)) {
-        x11_width = disp->full_width;
-        x11_height = disp->full_height;
-    }
     if (x11_width <= 0) {
         x11_width = target_width;
     }
