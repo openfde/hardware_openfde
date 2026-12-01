@@ -209,11 +209,8 @@ struct display {
     int full_height;
     int virtual_width = 0;
     int virtual_height = 0;
-    // x11_fullscreen_* is the fullscreen window size (== virtual_*).
     // Forward maps Android/AOSP coordinates to the X11 fullscreen window.
     // Reverse maps X11 input coordinates back to Android/AOSP.
-    int x11_fullscreen_width = 0;
-    int x11_fullscreen_height = 0;
     double aosp_to_x11_scale_x = 1.0;
     double aosp_to_x11_scale_y = 1.0;
     double x11_to_aosp_scale_x = 1.0;
@@ -369,18 +366,18 @@ struct window {
 // The HWC 1.4 screen-configuration table (ScreenConfig / screenConfigs /
 // gScreenConfigCount / screen_configs_* ) lives in ../common/screen_config.h.
 
-// Recomputes the X11 fullscreen window size (the virtual monitor size, falling
-// back to the physical size) and the AOSP<->X11 scale factors for an AOSP
-// display of aosp_w x aosp_h.
+// Recomputes the AOSP<->X11 scale factors between an AOSP display of
+// aosp_w x aosp_h and the fullscreen window (the virtual monitor size,
+// falling back to the physical size).
 static inline void
 x11_update_scale(struct display *display, int aosp_w, int aosp_h)
 {
-    int x11_w = display->virtual_width > 0 ? display->virtual_width : display->full_width;
-    int x11_h = display->virtual_height > 0 ? display->virtual_height : display->full_height;
-    if (x11_w <= 0) x11_w = aosp_w;
-    if (x11_h <= 0) x11_h = aosp_h;
-    display->x11_fullscreen_width = x11_w;
-    display->x11_fullscreen_height = x11_h;
+    if (display->virtual_width <= 0) display->virtual_width = display->full_width;
+    if (display->virtual_height <= 0) display->virtual_height = display->full_height;
+    if (display->virtual_width <= 0) display->virtual_width = aosp_w;
+    if (display->virtual_height <= 0) display->virtual_height = aosp_h;
+    const int x11_w = display->virtual_width;
+    const int x11_h = display->virtual_height;
     display->aosp_to_x11_scale_x = aosp_w > 0 ? (double)x11_w / aosp_w : 1.0;
     display->aosp_to_x11_scale_y = aosp_h > 0 ? (double)x11_h / aosp_h : 1.0;
     display->x11_to_aosp_scale_x = x11_w > 0 ? (double)aosp_w / x11_w : 1.0;
