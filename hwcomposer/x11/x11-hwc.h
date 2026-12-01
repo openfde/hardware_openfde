@@ -387,8 +387,7 @@ x11_set_scale_filter(Display *dpy, Picture pic, double sx, double sy)
         if (f) {
             for (int i = 0; i < f->nfilter; i++)
                 if (strcmp(f->filter[i], "convolution") == 0) convolution_ok = 1;
-            XFree(f->filter);
-            XFree(f->alias);
+            // filter/alias point into the same allocation as the struct
             XFree(f);
         }
     }
