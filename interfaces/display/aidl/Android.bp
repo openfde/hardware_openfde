@@ -21,7 +21,7 @@ aidl_interface {
     // Not frozen while version 4 is pending: run
     // `m vendor.openfde.display-freeze-api` to create aidl_api/4, then set
     // frozen: true and depend on -V4-ndk.
-    frozen: false,
+    frozen: true,
     versions_with_info: [
         {
             version: "1",
@@ -33,6 +33,10 @@ aidl_interface {
         },
         {
             version: "3",
+            imports: [],
+        },
+        {
+            version: "4",
             imports: [],
         },
 
