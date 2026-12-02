@@ -1133,6 +1133,25 @@ Error X11Backend::present(Hwc2Display& display) {
         }
     }
 
+    // Debounced: only after the X11 size has been stable for 500ms.
+    int64_t pending = disp->target_request_ms.load();
+    if (pending && disp->display_type == HWC_DISPLAY_PRIMARY &&
+        property_get_bool("persist.openfde.auto_resolution", 1)) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t now = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
+        if (now - pending >= 500 &&
+            disp->target_request_ms.compare_exchange_strong(pending, 0)) {
+            int tw, th;
+            if (screen_config_pick_nearest(disp->virtual_width, disp->virtual_height, &tw, &th) &&
+                (tw != disp->width || th != disp->height)) {
+                ALOGI("auto resolution: virtual %dx%d -> request AOSP %dx%d",
+                      disp->virtual_width, disp->virtual_height, tw, th);
+                screen_config_publish_target(tw, th, disp->refresh / 1000.0);
+            }
+        }
+    }
+
     std::scoped_lock lock(disp->windowsMutex);
     if (disp->window_scale_dirty.exchange(false)) {
         for (auto& w : windows) {

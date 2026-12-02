@@ -227,6 +227,9 @@ struct display {
     // Set by the X event thread after a RandR change; present() then reapplies
     // the Xlib scale transforms, since Xlib is only used from the present thread.
     std::atomic<bool> window_scale_dirty{false};
+    // Monotonic ms of the last RandR change (0 = none pending). present()
+    // publishes the target AOSP resolution once it stays quiet for a while.
+    std::atomic<int64_t> target_request_ms{0};
     std::map<buffer_handle_t, struct buffer *> buffer_map;
     std::array<uint8_t, 239> keysDown;
 

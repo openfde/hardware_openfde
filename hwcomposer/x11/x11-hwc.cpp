@@ -1337,6 +1337,11 @@ static void handle_screen_change(struct display *display)
 
     xcb_flush(display->xcbconnection);
     display->window_scale_dirty = true;
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        display->target_request_ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
+    }
 
     // 运行时 X11 两屏左右对调后,重新发布外部屏相对主屏的位置。
     // framework 侧监听该 property 变化并重排 Android DisplayTopology,
