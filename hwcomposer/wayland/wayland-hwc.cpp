@@ -119,6 +119,20 @@ void find_primary(struct display *d) {
 }
 
 
+// Called on the dispatch thread when an output reports new mode/size data.
+static void output_geometry_changed(struct output *out) {
+    struct display *d = out->display;
+    if (!d || !d->output_ready)
+        return;
+    find_primary(d);
+    if (d->primary != out)
+        return;
+    d->output_dirty = true;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    d->target_request_ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
+}
+
 static void xdg_output_logical_position(void *data, struct zxdg_output_v1 *xdg_output,
                                         int32_t x, int32_t y) {
     ALOGW("xdg_output_logical_position logical_x: %d, logical_y: %d", x, y);
@@ -140,6 +154,7 @@ static void xdg_output_done(void *data, struct zxdg_output_v1 *xdg_output) {
     (void)xdg_output;
     struct output *out = (struct output *)data;
     out->done = 1;
+    output_geometry_changed(out);
 }
 
 static void xdg_output_name(void *data, struct zxdg_output_v1 *xdg_output,
@@ -1778,7 +1793,7 @@ output_handle_done(void *data, struct wl_output *)
 
     struct output *out = (struct output *)data;
     out->done = 1;
-
+    output_geometry_changed(out);
 }
 
 static void
@@ -2223,6 +2238,7 @@ registry_handle_global(void *data, struct wl_registry *registry,
         ALOGE("wl_output version: %d",version);
         struct output *out = &d->outputs[d->num_outputs++];
         out->registry_id = id;
+        out->display = d;
         out->wl_output = (struct wl_output*)wl_registry_bind(registry, id, &wl_output_interface, std::min(version, 3U));
         wl_output_add_listener(out->wl_output, &output_listener, out);
 
@@ -2466,6 +2482,7 @@ create_display(const char *gralloc, int target)
     display->gesture_scale = 160;
     sim_init_timer();
     sim_set_display(display);
+    display->output_ready = true;
     return display;
 }
 

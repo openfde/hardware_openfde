@@ -116,6 +116,7 @@ struct output {
     int32_t pixel_height;    // Pixel height (physical pixel resolution) of the current mode.
     int done;
     int32_t refresh;
+    struct display *display;   // owner, used to report runtime mode changes
 };
 
 
@@ -200,6 +201,11 @@ struct display {
     int full_width;
     int full_height;
     int surface_width = 0;
+    // Set once create_display() finished; output events before that are init.
+    bool output_ready = false;
+    // Set by the wayland dispatch thread when the primary output mode/size
+    // changed; present() re-derives full_*, scale and surface_* from it.
+    std::atomic<bool> output_dirty{false};
     // Monotonic ms (+1) of the last scale change, 0 = none pending. present()
     // requests the nearest AOSP preset once it stays quiet for a while.
     std::atomic<int64_t> target_request_ms{0};

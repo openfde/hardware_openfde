@@ -520,6 +520,32 @@ static const struct wp_presentation_feedback_listener feedback_listener = {
 Error WaylandBackend::present(Hwc2Display& display) {
     char property[PROPERTY_VALUE_MAX];
 
+    // The primary output's mode/scale changed at runtime: re-derive the
+    // physical size and surface size, then resize the windows to match.
+    if (mDisplay->output_dirty.exchange(false) && mDisplay->primary &&
+        mDisplay->primary->pixel_width > 0 && mDisplay->primary->pixel_height > 0) {
+        struct output* p = mDisplay->primary;
+        mDisplay->full_width = p->pixel_width;
+        mDisplay->full_height = p->pixel_height;
+        if (!mDisplay->preferred_scale && p->logical_width > 0) {
+            double scale = (double)p->pixel_width / p->logical_width;
+            scale = round(scale * 100.0) / 100.0;
+            if (scale == 1 && p->scale > 1)
+                scale = p->scale;
+            mDisplay->scale = scale;
+            mDisplay->locally_calculated_scale = scale;
+        }
+        mDisplay->surface_width = (int)(mDisplay->full_width / mDisplay->scale);
+        mDisplay->surface_height = (int)(mDisplay->full_height / mDisplay->scale);
+        wl_update_scale(mDisplay);
+        mDisplay->geo_changed = true;
+        ALOGI("output changed: physical %dx%d scale %.2f surface %dx%d",
+              mDisplay->full_width, mDisplay->full_height, mDisplay->scale,
+              mDisplay->surface_width, mDisplay->surface_height);
+        std::scoped_lock lock(mDisplay->windowsMutex);
+        resizeWindows(mDisplay->surface_width, mDisplay->surface_height);
+    }
+
     // Debounced: only after the surface size has been stable for 500ms.
     int64_t pending = mDisplay->target_request_ms.load();
     if (pending && mDevice && display.isPrimary() &&
