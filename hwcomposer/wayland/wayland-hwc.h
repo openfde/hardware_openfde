@@ -33,6 +33,7 @@
 #include <cutils/native_handle.h>
 #include <utils/Timers.h>
 
+#include <atomic>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -199,6 +200,9 @@ struct display {
     int full_width;
     int full_height;
     int surface_width = 0;
+    // Monotonic ms (+1) of the last scale change, 0 = none pending. present()
+    // requests the nearest AOSP preset once it stays quiet for a while.
+    std::atomic<int64_t> target_request_ms{0};
     int surface_height = 0;
     double aosp_to_wl_scale_x = 1.0;
     double aosp_to_wl_scale_y = 1.0;

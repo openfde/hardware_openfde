@@ -122,6 +122,9 @@ class WaylandBackend : public Hwc2Backend {
     // Backend threads: wayland dispatch, window service and egl worker
     int startThreads();
 
+  public:
+    void setDevice(Hwc2Device* device) { mDevice = device; }
+
   private:
     void resizeWindows(int target_width, int target_height);
 
@@ -138,6 +141,8 @@ class WaylandBackend : public Hwc2Backend {
     struct display* mDisplay;
     std::map<std::string, struct window*> mWindows;
     bool mUseSubsurface;
+    // Set after the Hwc2Device exists; used to ask the framework for a mode.
+    Hwc2Device* mDevice = nullptr;
     bool mMultiWindows;
 
     pthread_t mWaylandThread = 0;
@@ -514,6 +519,27 @@ static const struct wp_presentation_feedback_listener feedback_listener = {
 
 Error WaylandBackend::present(Hwc2Display& display) {
     char property[PROPERTY_VALUE_MAX];
+
+    // Debounced: only after the surface size has been stable for 500ms.
+    int64_t pending = mDisplay->target_request_ms.load();
+    if (pending && mDevice && display.isPrimary() &&
+        property_get_bool("persist.openfde.auto_resolution", 1)) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t now = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
+        if (now - pending >= 500 &&
+            mDisplay->target_request_ms.compare_exchange_strong(pending, 0)) {
+            int tw, th;
+            if (screen_config_pick_nearest(mDisplay->surface_width, mDisplay->surface_height,
+                                           &tw, &th) &&
+                (tw != mDisplay->width || th != mDisplay->height)) {
+                ALOGI("auto resolution: surface %dx%d -> request AOSP %dx%d",
+                      mDisplay->surface_width, mDisplay->surface_height, tw, th);
+                mDevice->notifyDisplayModeRequest(tw, th,
+                    mDisplay->refresh > 1000 ? mDisplay->refresh / 1000.0f : 60.0f);
+            }
+        }
+    }
 
     if (mDisplay->geo_changed) {
         for (auto it = mDisplay->buffer_map.begin(); it != mDisplay->buffer_map.end(); it++) {
@@ -1279,6 +1305,7 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
     dev->common.module = const_cast<hw_module_t*>(module);
 
     auto* wlBackend = static_cast<WaylandBackend*>(&dev->backend());
+    wlBackend->setDevice(dev);
     wlBackend->createInitialWindow();
 
     if (wayland_display->refresh > 1000 && wayland_display->refresh < 1000000)
