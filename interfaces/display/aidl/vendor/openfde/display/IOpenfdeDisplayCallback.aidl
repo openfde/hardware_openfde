@@ -11,4 +11,6 @@ package vendor.openfde.display;
 @VintfStability
 interface IOpenfdeDisplayCallback {
 	oneway void onExternalDisplayEvent(int event);
+	// HWC asks the framework to switch the AOSP resolution.
+	oneway void onDisplayModeRequest(int width, int height, float refreshRate);
 }

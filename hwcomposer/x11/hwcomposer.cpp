@@ -1147,7 +1147,8 @@ Error X11Backend::present(Hwc2Display& display) {
                 (tw != disp->width || th != disp->height)) {
                 ALOGI("auto resolution: virtual %dx%d -> request AOSP %dx%d",
                       disp->virtual_width, disp->virtual_height, tw, th);
-                screen_config_publish_target(tw, th, disp->refresh / 1000.0);
+                if (mDevice)
+                    mDevice->notifyDisplayModeRequest(tw, th, disp->refresh > 0 ? disp->refresh / 1000.0f : 60.0f);
             }
         }
     }
