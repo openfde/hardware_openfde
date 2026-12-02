@@ -609,6 +609,11 @@ static void fractional_scale_handle_preferred_scale(void *data, struct wp_fracti
         display->scale = scale;
         display->locally_calculated_scale = scale;
         wl_update_scale(display);
+        {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            display->target_request_ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
+        }
         ALOGW("fractional_scale_handle_preferred_scale display->scale: %f", display->scale);
         display->preferred_scale = true;
     }
