@@ -64,8 +64,3 @@ void screen_config_publish_active_size(int width, int height);
 // logical size, so the remaining scaling is as close to 1:1 as possible.
 // Returns false when the table is not ready.
 bool screen_config_pick_nearest(int width, int height, int *outWidth, int *outHeight);
-
-// Asks the framework to switch the AOSP resolution. init.rc watches
-// openfde.target_seq and runs `cmd display set-user-preferred-display-mode`
-// with the published size and refresh rate (see device_fde init.fde.rc).
-void screen_config_publish_target(int width, int height, double refreshHz);

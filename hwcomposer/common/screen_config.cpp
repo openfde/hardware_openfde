@@ -189,14 +189,3 @@ bool screen_config_pick_nearest(int width, int height, int *outWidth, int *outHe
     *outHeight = screenConfigs[bestIndex].Height;
     return true;
 }
-
-void screen_config_publish_target(int width, int height, double refreshHz) {
-    static int seq = 0;
-    char value[32];
-    property_set("openfde.target_w", std::to_string(width).c_str());
-    property_set("openfde.target_h", std::to_string(height).c_str());
-    snprintf(value, sizeof(value), "%.6f", refreshHz > 0 ? refreshHz : 60.0);
-    property_set("openfde.target_fps", value);
-    // Written last: init.rc triggers on this one and reads the three above.
-    property_set("openfde.target_seq", std::to_string(++seq).c_str());
-}

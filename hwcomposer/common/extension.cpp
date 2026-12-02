@@ -33,11 +33,30 @@ OpenfdeDisplay::OpenfdeDisplay(Hwc2Device *device)
     // AIDL service (and ultimately SystemUI) can be notified.
     mDevice->setExternalDisplayEventListener(
         [this](int32_t event) {
-            if (mCallback != nullptr) {
+            sp<IOpenfdeDisplayCallbackV1_3> cb;
+            {
+                std::lock_guard<std::mutex> l(mCallbackMutex);
+                cb = mCallbackV14 != nullptr ? sp<IOpenfdeDisplayCallbackV1_3>(mCallbackV14)
+                                             : mCallback;
+            }
+            if (cb != nullptr) {
                 ALOGI("callbck onExternalDisplayEvent called");
-                mCallback->onExternalDisplayEvent(event);
+                cb->onExternalDisplayEvent(event);
             }else{
                 ALOGE("onExternalDisplayEvent callbck is null");
+            }
+        });
+    mDevice->setDisplayModeRequestListener(
+        [this](int32_t width, int32_t height, float refreshRate) {
+            sp<IOpenfdeDisplayCallback> cb;
+            {
+                std::lock_guard<std::mutex> l(mCallbackMutex);
+                cb = mCallbackV14;
+            }
+            if (cb != nullptr) {
+                cb->onDisplayModeRequest(width, height, refreshRate);
+            } else {
+                ALOGW("onDisplayModeRequest: no 1.4 callback registered");
             }
         });
 }
@@ -143,8 +162,16 @@ Return<bool> OpenfdeDisplay::isExternalDisplaySupported() {
 }
 
 // Methods from ::vendor::openfde::display::V1_3::IOpenfdeDisplay follow.
-Return<void> OpenfdeDisplay::registerCallback(const sp<IOpenfdeDisplayCallback> &cb) {
+Return<void> OpenfdeDisplay::registerCallback(const sp<IOpenfdeDisplayCallbackV1_3> &cb) {
+    std::lock_guard<std::mutex> l(mCallbackMutex);
     mCallback = cb;
+    return ::android::hardware::Void();
+}
+
+// Methods from ::vendor::openfde::display::V1_4::IOpenfdeDisplay follow.
+Return<void> OpenfdeDisplay::registerCallback_1_4(const sp<IOpenfdeDisplayCallback> &cb) {
+    std::lock_guard<std::mutex> l(mCallbackMutex);
+    mCallbackV14 = cb;
     return ::android::hardware::Void();
 }
 
