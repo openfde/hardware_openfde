@@ -21,7 +21,8 @@
 
 // Preset resolutions offered in addition to the real one.
 static const ScreenConfig presetScreenConfigs[] = {
-    {1280,720,160},
+    {1280,720,126},
+    {1440,900,135},
     {1920,1080,160}, // Full HD
     {2560,1440,256}, // 2K
     {2560,1600,256},
