@@ -31,6 +31,14 @@ static const ScreenConfig presetScreenConfigs[] = {
 static const int presetScreenConfigCount =
     sizeof(presetScreenConfigs) / sizeof(presetScreenConfigs[0]);
 
+// The first three presets (1280x720, 1440x900, 1920x1080) are always
+// advertised, even when they exceed the real display resolution.
+static const int minimumProtectedPresetCount = 3;
+
+static bool isMinimumProtectedPreset(int index) {
+    return index >= 0 && index < minimumProtectedPresetCount;
+}
+
 ScreenConfig *screenConfigs = nullptr;
 int gScreenConfigCount = 0;
 
@@ -58,10 +66,10 @@ void screen_configs_init(int realWidth, int realHeight) {
     // DisplayManagerService does not persist or restore that choice.
     int count = 1; // slot 0 is always the real resolution
     for (int i = 0; i < presetScreenConfigCount; i++) {
-        if (presetScreenConfigs[i].Width <= realWidth &&
-            presetScreenConfigs[i].Height <= realHeight &&
-            (presetScreenConfigs[i].Width != realWidth ||
-             presetScreenConfigs[i].Height != realHeight)) {
+        const ScreenConfig &preset = presetScreenConfigs[i];
+        const bool sameAsReal = preset.Width == realWidth && preset.Height == realHeight;
+        const bool fitsReal = preset.Width <= realWidth && preset.Height <= realHeight;
+        if (!sameAsReal && (fitsReal || isMinimumProtectedPreset(i))) {
             count++;
         }
     }
@@ -77,20 +85,20 @@ void screen_configs_init(int realWidth, int realHeight) {
 
     int slot = 1;
     for (int i = 0; i < presetScreenConfigCount; i++) {
-        if (presetScreenConfigs[i].Width == realWidth &&
-            presetScreenConfigs[i].Height == realHeight) {
+        const ScreenConfig &preset = presetScreenConfigs[i];
+        const bool sameAsReal = preset.Width == realWidth && preset.Height == realHeight;
+        const bool fitsReal = preset.Width <= realWidth && preset.Height <= realHeight;
+        if (sameAsReal) {
             ALOGI("skip preset %dx%d: same as real resolution",
-                  presetScreenConfigs[i].Width, presetScreenConfigs[i].Height);
+                  preset.Width, preset.Height);
             continue;
         }
-        if (presetScreenConfigs[i].Width > realWidth ||
-            presetScreenConfigs[i].Height > realHeight) {
+        if (!fitsReal && !isMinimumProtectedPreset(i)) {
             ALOGI("skip preset %dx%d: exceeds real resolution %dx%d",
-                  presetScreenConfigs[i].Width, presetScreenConfigs[i].Height,
-                  realWidth, realHeight);
+                  preset.Width, preset.Height, realWidth, realHeight);
             continue;
         }
-        screenConfigs[slot++] = presetScreenConfigs[i];
+        screenConfigs[slot++] = preset;
     }
     gScreenConfigCount = count;
     ALOGI("screen configs initialized: count=%d real=%dx%d",
