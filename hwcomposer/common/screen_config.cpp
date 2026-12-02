@@ -10,6 +10,8 @@
 
 #include "screen_config.h"
 
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <new>
 #include <string>
@@ -165,4 +167,36 @@ void screen_config_publish_active_size(int width, int height) {
         height -= atoi(property);
     property_set("openfde.display_width", std::to_string(width).c_str());
     property_set("openfde.display_height", std::to_string(height).c_str());
+}
+
+bool screen_config_pick_nearest(int width, int height, int *outWidth, int *outHeight) {
+    if (width <= 0 || height <= 0 || !screenConfigs || gScreenConfigCount <= 0) {
+        return false;
+    }
+    double best = 0;
+    int bestIndex = -1;
+    for (int i = 0; i < gScreenConfigCount; i++) {
+        double rw = (double)screenConfigs[i].Width / width;
+        double rh = (double)screenConfigs[i].Height / height;
+        // Distance of the scale ratio from 1, symmetric for up/down scaling.
+        double d = std::fabs(std::log(rw)) + std::fabs(std::log(rh));
+        if (bestIndex < 0 || d < best) {
+            best = d;
+            bestIndex = i;
+        }
+    }
+    *outWidth = screenConfigs[bestIndex].Width;
+    *outHeight = screenConfigs[bestIndex].Height;
+    return true;
+}
+
+void screen_config_publish_target(int width, int height, double refreshHz) {
+    static int seq = 0;
+    char value[32];
+    property_set("openfde.target_w", std::to_string(width).c_str());
+    property_set("openfde.target_h", std::to_string(height).c_str());
+    snprintf(value, sizeof(value), "%.6f", refreshHz > 0 ? refreshHz : 60.0);
+    property_set("openfde.target_fps", value);
+    // Written last: init.rc triggers on this one and reads the three above.
+    property_set("openfde.target_seq", std::to_string(++seq).c_str());
 }
