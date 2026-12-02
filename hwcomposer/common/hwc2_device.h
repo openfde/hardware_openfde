@@ -345,6 +345,12 @@ class Hwc2Device : public hwc2_device_t {
     void setExternalDisplayEventListener(ExternalDisplayEventListener listener);
     void notifyExternalDisplayEvent(int32_t event);
 
+    // Asks the framework (via IOpenfdeDisplayCallback@1.4) to switch the AOSP
+    // resolution. Set by the vendor.openfde.display HIDL service.
+    using DisplayModeRequestListener = std::function<void(int32_t width, int32_t height, float refreshRate)>;
+    void setDisplayModeRequestListener(DisplayModeRequestListener listener);
+    void notifyDisplayModeRequest(int32_t width, int32_t height, float refreshRate);
+
     // Recursion is required since present()/validate() call back into the
     // backend, which may query display state that takes the same lock.
     std::recursive_mutex& stateMutex() { return mStateMutex; }
@@ -446,6 +452,7 @@ class Hwc2Device : public hwc2_device_t {
 
     // External display event listener (set by the HIDL extension service).
     ExternalDisplayEventListener mExternalDisplayEventListener;
+    DisplayModeRequestListener mDisplayModeRequestListener;
 };
 
 }  // namespace openfde
