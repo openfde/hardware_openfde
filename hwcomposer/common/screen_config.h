@@ -51,3 +51,16 @@ int screen_config_set_and_get_index(int width, int height);
 // displays track their active slot in active_config, which falls back to the
 // real resolution until the table is ready.
 bool screen_config_is_active(bool isPrimary, int active_config, int config);
+
+// Resolves a config slot to its resolution. Returns false when the slot is
+// out of range or has no valid size (callers should answer Error::BadConfig).
+bool screen_config_get_size(int config, int *width, int *height);
+
+// Publishes the active resolution (minus the optional width/height padding
+// properties) so the input side tracks the current display size.
+void screen_config_publish_active_size(int width, int height);
+
+// Picks the table entry whose size is closest (by scale ratio) to the given
+// logical size, so the remaining scaling is as close to 1:1 as possible.
+// Returns false when the table is not ready.
+bool screen_config_pick_nearest(int width, int height, int *outWidth, int *outHeight);

@@ -2,8 +2,11 @@
 
 #include <aidl/vendor/openfde/display/BnOpenfdeDisplay.h>
 #include <aidl/vendor/openfde/display/IOpenfdeDisplayCallback.h>
+#include <mutex>
 #include <vendor/openfde/display/1.2/IOpenfdeDisplay.h>
 #include <vendor/openfde/display/1.3/IOpenfdeDisplay.h>
+#include <vendor/openfde/display/1.4/IOpenfdeDisplay.h>
+#include <vendor/openfde/display/1.4/IOpenfdeDisplayCallback.h>
 
 namespace aidl {
 namespace vendor {
@@ -26,6 +29,11 @@ private:
     android::sp<::vendor::openfde::display::V1_2::IOpenfdeDisplay> mHidlDisplay;
     // 1.3 提供 registerCallback（事件订阅）
     android::sp<::vendor::openfde::display::V1_3::IOpenfdeDisplay> mHidlDisplayV3;
+    // 1.4 提供带 onDisplayModeRequest 的回调
+    android::sp<::vendor::openfde::display::V1_4::IOpenfdeDisplay> mHidlDisplayV4;
+    std::mutex mCallbackMutex;
+    // Single HIDL callback registered with hwcomposer; fans out to AIDL clients.
+    android::sp<::vendor::openfde::display::V1_4::IOpenfdeDisplayCallback> mFanout;
 };
 
 }  // namespace display

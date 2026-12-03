@@ -123,6 +123,9 @@ class WaylandBackend : public Hwc2Backend {
     // Backend threads: wayland dispatch, window service and egl worker
     int startThreads();
 
+  public:
+    void setDevice(Hwc2Device* device) { mDevice = device; }
+
   private:
     void resizeWindows(int target_width, int target_height);
 
@@ -139,6 +142,8 @@ class WaylandBackend : public Hwc2Backend {
     struct display* mDisplay;
     std::map<std::string, struct window*> mWindows;
     bool mUseSubsurface;
+    // Set after the Hwc2Device exists; used to ask the framework for a mode.
+    Hwc2Device* mDevice = nullptr;
     bool mMultiWindows;
 
     pthread_t mWaylandThread = 0;
@@ -149,8 +154,8 @@ class WaylandBackend : public Hwc2Backend {
 static void setupViewportDestination(wp_viewport* viewport, hwc_rect_t frame,
                                      struct display* display) {
     wp_viewport_set_destination(viewport,
-            fmax(1, ceil((frame.right - frame.left) / display->scale)),
-            fmax(1, ceil((frame.bottom - frame.top) / display->scale)));
+            fmax(1, ceil((frame.right - frame.left) * display->aosp_to_wl_scale_x)),
+            fmax(1, ceil((frame.bottom - frame.top) * display->aosp_to_wl_scale_y)));
 }
 
 void WaylandBackend::eraseCursorLayerBuffer(buffer_handle_t handle) {
@@ -389,8 +394,12 @@ struct wl_surface* WaylandBackend::getSurface(hwc_rect_t frame, hwc_frect_t crop
         mDisplay->layers[window->surface] = {
             .x = frame.left,
             .y = frame.top };
-        if ((!multi && mDisplay->scale != 1 && mDisplay->viewporter && !window->viewport) ||
-            mDisplay->preferred_scale) {
+        // The AOSP resolution may differ from the physical one, in which case
+        // the viewport stretches it to the fullscreen surface even at scale 1.
+        const bool needViewport = mDisplay->viewporter &&
+                (mDisplay->scale != 1 || mDisplay->aosp_to_wl_scale_x != 1.0 ||
+                 mDisplay->aosp_to_wl_scale_y != 1.0);
+        if ((needViewport && !window->viewport) || mDisplay->preferred_scale) {
             if (mDisplay->preferred_scale) {
                 mDisplay->preferred_scale = false;
             }
@@ -400,14 +409,15 @@ struct wl_surface* WaylandBackend::getSurface(hwc_rect_t frame, hwc_frect_t crop
             }
             setupViewportDestination(window->viewport, frame, mDisplay);
 
-            mDisplay->width = (int)(mDisplay->full_width / mDisplay->scale);
-            mDisplay->height = (int)(mDisplay->full_height / mDisplay->scale);
+            mDisplay->surface_width = (int)(mDisplay->full_width / mDisplay->scale);
+            mDisplay->surface_height = (int)(mDisplay->full_height / mDisplay->scale);
+            wl_update_scale(mDisplay);
 
             if (window->bg_viewport) {
                 wl_surface_attach(window->bg_surface, window->bg_buffer, 0, 0);
                 wl_surface_damage_buffer(window->bg_surface, 0, 0, 1, 1);
-                wp_viewport_set_destination(window->bg_viewport, mDisplay->width,
-                                            mDisplay->height);
+                wp_viewport_set_destination(window->bg_viewport, mDisplay->surface_width,
+                                            mDisplay->surface_height);
                 wl_surface_commit(window->bg_surface);
             }
             find_primary(mDisplay);
@@ -417,6 +427,9 @@ struct wl_surface* WaylandBackend::getSurface(hwc_rect_t frame, hwc_frect_t crop
             } else {
                 xdg_toplevel_set_fullscreen(window->xdg_toplevel, NULL);
             }
+        } else if (window->viewport) {
+            // Keep the stretch current after a resolution switch.
+            setupViewportDestination(window->viewport, frame, mDisplay);
         }
         return window->surface;
     }
@@ -464,8 +477,8 @@ struct wl_surface* WaylandBackend::getSurface(hwc_rect_t frame, hwc_frect_t crop
     }
 
     wl_subsurface_set_position(window->subsurfaces[window->lastLayer],
-                               floor(frame.left / mDisplay->scale),
-                               floor(frame.top / mDisplay->scale));
+                               floor(frame.left * mDisplay->aosp_to_wl_scale_x),
+                               floor(frame.top * mDisplay->aosp_to_wl_scale_y));
 
     mDisplay->layers[window->surfaces[window->lastLayer]] = {
         .x = frame.left,
@@ -507,6 +520,53 @@ static const struct wp_presentation_feedback_listener feedback_listener = {
 
 Error WaylandBackend::present(Hwc2Display& display) {
     char property[PROPERTY_VALUE_MAX];
+
+    // The primary output's mode/scale changed at runtime: re-derive the
+    // physical size and surface size, then resize the windows to match.
+    if (mDisplay->output_dirty.exchange(false) && mDisplay->primary &&
+        mDisplay->primary->pixel_width > 0 && mDisplay->primary->pixel_height > 0) {
+        struct output* p = mDisplay->primary;
+        mDisplay->full_width = p->pixel_width;
+        mDisplay->full_height = p->pixel_height;
+        if (!mDisplay->preferred_scale && p->logical_width > 0) {
+            double scale = (double)p->pixel_width / p->logical_width;
+            scale = round(scale * 100.0) / 100.0;
+            if (scale == 1 && p->scale > 1)
+                scale = p->scale;
+            mDisplay->scale = scale;
+            mDisplay->locally_calculated_scale = scale;
+        }
+        mDisplay->surface_width = (int)(mDisplay->full_width / mDisplay->scale);
+        mDisplay->surface_height = (int)(mDisplay->full_height / mDisplay->scale);
+        wl_update_scale(mDisplay);
+        mDisplay->geo_changed = true;
+        ALOGI("output changed: physical %dx%d scale %.2f surface %dx%d",
+              mDisplay->full_width, mDisplay->full_height, mDisplay->scale,
+              mDisplay->surface_width, mDisplay->surface_height);
+        std::scoped_lock lock(mDisplay->windowsMutex);
+        resizeWindows(mDisplay->surface_width, mDisplay->surface_height);
+    }
+
+    // Debounced: only after the surface size has been stable for 500ms.
+    int64_t pending = mDisplay->target_request_ms.load();
+    if (pending && mDevice && display.isPrimary() &&
+        property_get_bool("persist.openfde.auto_resolution", 1)) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t now = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
+        if (now - pending >= 500 &&
+            mDisplay->target_request_ms.compare_exchange_strong(pending, 0)) {
+            int tw, th;
+            if (screen_config_pick_nearest(mDisplay->surface_width, mDisplay->surface_height,
+                                           &tw, &th) &&
+                (tw != mDisplay->width || th != mDisplay->height)) {
+                ALOGI("auto resolution: surface %dx%d -> request AOSP %dx%d",
+                      mDisplay->surface_width, mDisplay->surface_height, tw, th);
+                mDevice->notifyDisplayModeRequest(tw, th,
+                    mDisplay->refresh > 1000 ? mDisplay->refresh / 1000.0f : 60.0f);
+            }
+        }
+    }
 
     if (mDisplay->geo_changed) {
         for (auto it = mDisplay->buffer_map.begin(); it != mDisplay->buffer_map.end(); it++) {
@@ -919,8 +979,8 @@ Error WaylandBackend::present(Hwc2Display& display) {
                 close(fence);
             }
             presentOne(display.clientTarget(), display.clientTargetExt(),
-                       {0, 0, mDisplay->full_width, mDisplay->full_height},
-                       {0.0f, 0.0f, (float)mDisplay->full_width, (float)mDisplay->full_height},
+                       {0, 0, mDisplay->width, mDisplay->height},
+                       {0.0f, 0.0f, (float)mDisplay->width, (float)mDisplay->height},
                        Transform::None, "", display.takeClientTargetAcquireFence());
             continue;
         }
@@ -940,8 +1000,8 @@ Error WaylandBackend::present(Hwc2Display& display) {
         // In non-subsurface mode only the client target is shown, as the
         // topmost layer, same as the former HWC1 framebuffer target
         presentOne(display.clientTarget(), display.clientTargetExt(),
-                   {0, 0, mDisplay->full_width, mDisplay->full_height},
-                   {0.0f, 0.0f, (float)mDisplay->full_width, (float)mDisplay->full_height},
+                   {0, 0, mDisplay->width, mDisplay->height},
+                   {0.0f, 0.0f, (float)mDisplay->width, (float)mDisplay->height},
                    Transform::None, "", display.takeClientTargetAcquireFence());
     }
 
@@ -987,7 +1047,9 @@ Error WaylandBackend::present(Hwc2Display& display) {
 }
 
 Error WaylandBackend::setActiveConfig(Hwc2Display& /*display*/, hwc2_config_t config) {
-    if (config >= (hwc2_config_t)gScreenConfigCount) {
+    int target_width = 0;
+    int target_height = 0;
+    if (!screen_config_get_size(config, &target_width, &target_height)) {
         ALOGE("unsupported active config %u", (unsigned)config);
         return Error::BadConfig;
     }
@@ -996,40 +1058,22 @@ Error WaylandBackend::setActiveConfig(Hwc2Display& /*display*/, hwc2_config_t co
         return Error::None;
     }
 
-    // config 0 is the real resolution, the others are deduplicated presets
-    if (screenConfigs[config].Width == 0 || screenConfigs[config].Height == 0) {
-        return Error::BadConfig;
-    }
-    int target_width = screenConfigs[config].Width;
-    int target_height = screenConfigs[config].Height;
-
-    mDisplay->full_width = target_width;
-    mDisplay->full_height = target_height;
-    mDisplay->geo_changed = true;
+    // full_* stays the physical resolution; the AOSP target is stretched to
+    // the fullscreen surface through the viewport.
     mDisplay->width = target_width;
     mDisplay->height = target_height;
+    mDisplay->geo_changed = true;
+    mDisplay->surface_width = (int)(mDisplay->full_width / mDisplay->scale);
+    mDisplay->surface_height = (int)(mDisplay->full_height / mDisplay->scale);
+    wl_update_scale(mDisplay);
     mDisplay->primary_x = 0;
     mDisplay->primary_y = 0;
     {
         std::scoped_lock lock(mDisplay->windowsMutex);
-        resizeWindows(target_width, target_height);
+        resizeWindows(mDisplay->surface_width, mDisplay->surface_height);
     }
 
-    // Publish the new active resolution so the input side (EventHub raw axis
-    // ranges, PointerChoreographer edge threshold) tracks the current display
-    // size. getAttribute() only updates these properties when the active
-    // config's attributes are queried, which is not guaranteed on a switch.
-    {
-        char property[PROPERTY_VALUE_MAX];
-        int prop_width = target_width;
-        int prop_height = target_height;
-        if (property_get("persist.openfde.width_padding", property, nullptr) > 0)
-            prop_width -= atoi(property);
-        if (property_get("persist.openfde.height_padding", property, nullptr) > 0)
-            prop_height -= atoi(property);
-        property_set("openfde.display_width", std::to_string(prop_width).c_str());
-        property_set("openfde.display_height", std::to_string(prop_height).c_str());
-    }
+    screen_config_publish_active_size(target_width, target_height);
 
     ALOGI("setActiveConfig: config=%u resized windows to %dx%d",
           (unsigned)config, target_width, target_height);
@@ -1288,6 +1332,7 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
     dev->common.module = const_cast<hw_module_t*>(module);
 
     auto* wlBackend = static_cast<WaylandBackend*>(&dev->backend());
+    wlBackend->setDevice(dev);
     wlBackend->createInitialWindow();
 
     if (wayland_display->refresh > 1000 && wayland_display->refresh < 1000000)
