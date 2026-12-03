@@ -34,6 +34,7 @@
 #include <cutils/native_handle.h>
 #include <utils/Timers.h>
 
+#include <atomic>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -116,6 +117,7 @@ struct output {
     int32_t pixel_height;    // Pixel height (physical pixel resolution) of the current mode.
     int done;
     int32_t refresh;
+    struct display *display;   // owner, used to report runtime mode changes
 };
 
 
@@ -190,8 +192,29 @@ struct display {
 
     int width;
     int height;
+    // full_*: real physical resolution of the output (never changed by a
+    // resolution switch). width/height: the active AOSP resolution.
+    // surface_*: size of the fullscreen surface in Wayland surface
+    // coordinates (full_* / scale; Wayland has no virtual resolution); AOSP
+    // is stretched to it via the viewport. aosp_to_wl_* maps AOSP pixels to
+    // surface coordinates and wl_to_aosp_* maps input coordinates back; they
+    // are 1/scale and scale when AOSP equals the physical resolution.
     int full_width;
     int full_height;
+    int surface_width = 0;
+    // Set once create_display() finished; output events before that are init.
+    bool output_ready = false;
+    // Set by the wayland dispatch thread when the primary output mode/size
+    // changed; present() re-derives full_*, scale and surface_* from it.
+    std::atomic<bool> output_dirty{false};
+    // Monotonic ms (+1) of the last scale change, 0 = none pending. present()
+    // requests the nearest AOSP preset once it stays quiet for a while.
+    std::atomic<int64_t> target_request_ms{0};
+    int surface_height = 0;
+    double aosp_to_wl_scale_x = 1.0;
+    double aosp_to_wl_scale_y = 1.0;
+    double wl_to_aosp_scale_x = 1.0;
+    double wl_to_aosp_scale_y = 1.0;
     int refresh;
     uint32_t *formats;
     int formats_count;
@@ -305,6 +328,27 @@ create_shm_wl_buffer(struct display *display, struct buffer *buffer,
 
 void
 snapshot_inactive_app_window(struct display *display, struct window *window);
+
+// Recomputes the AOSP<->surface scale factors from the physical size, the
+// compositor scale and the active AOSP resolution.
+static inline void
+wl_update_scale(struct display *display)
+{
+    const double scale = display->scale > 0 ? display->scale : 1.0;
+    const int aosp_w = display->width > 0 ? display->width : display->full_width;
+    const int aosp_h = display->height > 0 ? display->height : display->full_height;
+    if (aosp_w <= 0 || aosp_h <= 0 || display->full_width <= 0 || display->full_height <= 0) {
+        display->aosp_to_wl_scale_x = display->aosp_to_wl_scale_y = 1.0 / scale;
+        display->wl_to_aosp_scale_x = display->wl_to_aosp_scale_y = scale;
+        return;
+    }
+    const double surface_w = display->full_width / scale;
+    const double surface_h = display->full_height / scale;
+    display->aosp_to_wl_scale_x = surface_w / aosp_w;
+    display->aosp_to_wl_scale_y = surface_h / aosp_h;
+    display->wl_to_aosp_scale_x = aosp_w / surface_w;
+    display->wl_to_aosp_scale_y = aosp_h / surface_h;
+}
 
 struct display *
 create_display(const char* gralloc,int target);

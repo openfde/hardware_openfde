@@ -621,17 +621,18 @@ static void fill_present_layer(struct display* disp, hwc_rect_t frame, hwc_frect
     out->src_h = sh;
 
     if (use_subsurface) {
-        double scale = disp->scale > 0 ? disp->scale : 1.0;
-        out->dst_x = (int)floor(frame.left / scale);
-        out->dst_y = (int)floor(frame.top / scale);
-        out->dst_w = (int)fmax(1, ceil((frame.right - frame.left) / scale));
-        out->dst_h = (int)fmax(1, ceil((frame.bottom - frame.top) / scale));
+        out->dst_x = (int)floor(frame.left * disp->aosp_to_x11_scale_x);
+        out->dst_y = (int)floor(frame.top * disp->aosp_to_x11_scale_y);
+        out->dst_w = (int)fmax(1, ceil((frame.right - frame.left) * disp->aosp_to_x11_scale_x));
+        out->dst_h = (int)fmax(1, ceil((frame.bottom - frame.top) * disp->aosp_to_x11_scale_y));
     } else {
         /* 非 subsurface 模式只有 client target，铺满整个窗口。 */
         out->dst_x = 0;
         out->dst_y = 0;
-        out->dst_w = disp->width;
-        out->dst_h = disp->height;
+        out->dst_w = disp->virtual_width > 0
+                ? disp->virtual_width : disp->width;
+        out->dst_h = disp->virtual_height > 0
+                ? disp->virtual_height : disp->height;
     }
 }
 
@@ -1026,6 +1027,8 @@ int X11Backend::adjustWindowGeo(struct display* disp, hwc_rect_t frame, hwc_frec
         scale_transform.matrix[2][1] = XDoubleToFixed(0.0);
         scale_transform.matrix[2][2] = XDoubleToFixed(1.0);
         XRenderSetPictureTransform(disp->x11display, buf->xpicture, &scale_transform);
+        x11_set_scale_filter(disp->x11display, buf->xpicture,
+                             (double)src_width / dst_width, (double)src_height / dst_height);
     }else {
         // Reset to identity transform when no scaling is needed
         XTransform identity_transform;
@@ -1131,7 +1134,33 @@ Error X11Backend::present(Hwc2Display& display) {
         }
     }
 
+    // Debounced: only after the X11 size has been stable for 500ms.
+    int64_t pending = disp->target_request_ms.load();
+    if (pending && disp->display_type == HWC_DISPLAY_PRIMARY &&
+        property_get_bool("persist.openfde.auto_resolution", 1)) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t now = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
+        if (now - pending >= 500 &&
+            disp->target_request_ms.compare_exchange_strong(pending, 0)) {
+            int tw, th;
+            if (screen_config_pick_nearest(disp->virtual_width, disp->virtual_height, &tw, &th) &&
+                (tw != disp->width || th != disp->height)) {
+                ALOGI("auto resolution: virtual %dx%d -> request AOSP %dx%d",
+                      disp->virtual_width, disp->virtual_height, tw, th);
+                if (mDevice)
+                    mDevice->notifyDisplayModeRequest(tw, th, disp->refresh > 0 ? disp->refresh / 1000.0f : 60.0f);
+            }
+        }
+    }
+
     std::scoped_lock lock(disp->windowsMutex);
+    if (disp->window_scale_dirty.exchange(false)) {
+        for (auto& w : windows) {
+            if (w.second && w.second->backxpicture)
+                x11_apply_window_scale(disp, w.second);
+        }
+    }
     if (active_apps == "none") {
         // Clear all open windows
         for (auto it = windows.begin(); it != windows.end(); it++) {
@@ -1500,8 +1529,21 @@ Error X11Backend::present(Hwc2Display& display) {
         if (mUseSubsurface ) {
         	    adjustWindowGeo(disp, frame, crop, transform, buf, window, mUseSubsurface);
         }else {
-     	    XRenderComposite(disp->x11display, PictOpOver, buf->xpicture, None1, window->xpicture,
-		   	 0, 0, 0, 0, 0,0, disp->width, disp->height);
+            // Stretch the AOSP-sized buffer to the X11 fullscreen window
+            const int dstW = disp->virtual_width > 0 ? disp->virtual_width : disp->width;
+            const int dstH = disp->virtual_height > 0 ? disp->virtual_height : disp->height;
+            if (transform == Transform::None) {
+                XTransform stretch;
+                memset(&stretch, 0, sizeof(stretch));
+                stretch.matrix[0][0] = XDoubleToFixed(disp->x11_to_aosp_scale_x);
+                stretch.matrix[1][1] = XDoubleToFixed(disp->x11_to_aosp_scale_y);
+                stretch.matrix[2][2] = XDoubleToFixed(1.0);
+                XRenderSetPictureTransform(disp->x11display, buf->xpicture, &stretch);
+                x11_set_scale_filter(disp->x11display, buf->xpicture,
+                                     disp->x11_to_aosp_scale_x, disp->x11_to_aosp_scale_y);
+            }
+            XRenderComposite(disp->x11display, PictOpOver, buf->xpicture, None1, window->xpicture,
+                             0, 0, 0, 0, 0, 0, dstW, dstH);
         }
         window->last_layer_buffer = buf;
         window->lastLayer++;
@@ -1533,8 +1575,8 @@ Error X11Backend::present(Hwc2Display& display) {
                 close(fence);
             }
             presentOne(display.clientTarget(), display.clientTargetExt(),
-                       {0, 0, disp->full_width, disp->full_height},
-                       {0.0f, 0.0f, (float)disp->full_width, (float)disp->full_height},
+                       {0, 0, disp->width, disp->height},
+                       {0.0f, 0.0f, (float)disp->width, (float)disp->height},
                        Transform::None, "", display.takeClientTargetAcquireFence());
             continue;
         }
@@ -1554,8 +1596,8 @@ Error X11Backend::present(Hwc2Display& display) {
         // In non-subsurface mode only the client target is shown, as the
         // topmost layer, same as the former HWC1 framebuffer target
         presentOne(display.clientTarget(), display.clientTargetExt(),
-                   {0, 0, disp->full_width, disp->full_height},
-                   {0.0f, 0.0f, (float)disp->full_width, (float)disp->full_height},
+                   {0, 0, disp->width, disp->height},
+                   {0.0f, 0.0f, (float)disp->width, (float)disp->height},
                    Transform::None, "", display.takeClientTargetAcquireFence());
     }
 
@@ -1591,7 +1633,9 @@ Error X11Backend::present(Hwc2Display& display) {
                     setBlackBackground(disp, it->second);
                 }
                 XRenderComposite(disp->x11display, PictOpSrc, it->second->backxpicture, None1, it->second->xpicture,
-                    0, 0, 0, 0, 0,0, disp->width, disp->height);
+                        0, 0, 0, 0, 0, 0,
+                        disp->virtual_width > 0 ? disp->virtual_width : disp->width,
+                        disp->virtual_height > 0 ? disp->virtual_height : disp->height);
                 if (!it->second->rects.empty()) {
                     xcb_shape_rectangles(disp->xcbconnection,
                                         XCB_SHAPE_SO_SET,
@@ -1631,6 +1675,17 @@ void X11Backend::resizeX11Windows(struct display* disp,
     if (!disp) {
         return;
     }
+
+    // The X11 window stays fullscreen on the monitor at its virtual size
+    // (RandR CRTC, which is larger than the physical size under X11 fractional
+    // scaling); AOSP renders at target size and is stretched to it.
+    x11_update_scale(disp, target_width, target_height);
+    const int x11_width = disp->virtual_width;
+    const int x11_height = disp->virtual_height;
+
+    ALOGI("resizeX11Windows: AOSP=%dx%d X11-fullscreen=%dx%d matrix=(%.6fx,%.6fy)",
+          target_width, target_height, x11_width, x11_height,
+          disp->aosp_to_x11_scale_x, disp->aosp_to_x11_scale_y);
 
     struct window_snapshot {
         std::string key;
@@ -1698,7 +1753,9 @@ Error X11Backend::setActiveConfig(Hwc2Display& display, hwc2_config_t config) {
         return Error::BadConfig;
     }
 
-    if (config >= (hwc2_config_t)gScreenConfigCount) {
+    int target_width = 0;
+    int target_height = 0;
+    if (!screen_config_get_size(config, &target_width, &target_height)) {
         ALOGE("unsupported active config %u", (unsigned)config);
         return Error::BadConfig;
     }
@@ -1710,20 +1767,10 @@ Error X11Backend::setActiveConfig(Hwc2Display& display, hwc2_config_t config) {
     if (disp->active_config == config) {
         return Error::None;
     }
-    int target_width = 0;
-    int target_height = 0;
-    // config 0 is the real resolution, the others are deduplicated presets
-    if (screenConfigs[config].Width == 0 || screenConfigs[config].Height == 0) {
-        return Error::BadConfig;
-    }
-    target_width = screenConfigs[config].Width;
-    target_height = screenConfigs[config].Height;
     disp->geo_changed = true;
     disp->active_config = config;
     disp->width = target_width;
     disp->height = target_height;
-    disp->full_width = target_width;
-    disp->full_height = target_height;
     // primary_x/primary_y is the physical monitor's offset in the X11 virtual
     // desktop (queried from RandR by get_monitor_info() in create_display(),
     // e.g. (1920,0) when the primary monitor is on the right). It describes
@@ -1747,21 +1794,7 @@ Error X11Backend::setActiveConfig(Hwc2Display& display, hwc2_config_t config) {
     ALOGI("setActiveConfig: config=%u resized windows to %dx%d",
           (unsigned)config, target_width, target_height);
 
-    // Publish the new active resolution so the input side (EventHub raw axis
-    // ranges, PointerChoreographer edge threshold) tracks the current display
-    // size. getAttribute() only updates these properties when the active
-    // config's attributes are queried, which is not guaranteed on a switch.
-    {
-        char property[PROPERTY_VALUE_MAX];
-        int prop_width = target_width;
-        int prop_height = target_height;
-        if (property_get("persist.openfde.width_padding", property, nullptr) > 0)
-            prop_width -= atoi(property);
-        if (property_get("persist.openfde.height_padding", property, nullptr) > 0)
-            prop_height -= atoi(property);
-        property_set("openfde.display_width", std::to_string(prop_width).c_str());
-        property_set("openfde.display_height", std::to_string(prop_height).c_str());
-    }
+    screen_config_publish_active_size(target_width, target_height);
 
     return Error::None;
 }

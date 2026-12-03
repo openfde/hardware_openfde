@@ -10,14 +10,19 @@
 
 #include "screen_config.h"
 
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <new>
+#include <string>
 
 #include <cutils/properties.h>
 #include <log/log.h>
 
 // Preset resolutions offered in addition to the real one.
 static const ScreenConfig presetScreenConfigs[] = {
-    {1280,720,160},
+    {1280,720,126},
+    {1440,900,135},
     {1920,1080,160}, // Full HD
     {2560,1440,256}, // 2K
     {2560,1600,256},
@@ -25,6 +30,14 @@ static const ScreenConfig presetScreenConfigs[] = {
 };
 static const int presetScreenConfigCount =
     sizeof(presetScreenConfigs) / sizeof(presetScreenConfigs[0]);
+
+// The first three presets (1280x720, 1440x900, 1920x1080) are always
+// advertised, even when they exceed the real display resolution.
+static const int minimumProtectedPresetCount = 3;
+
+static bool isMinimumProtectedPreset(int index) {
+    return index >= 0 && index < minimumProtectedPresetCount;
+}
 
 ScreenConfig *screenConfigs = nullptr;
 int gScreenConfigCount = 0;
@@ -53,10 +66,10 @@ void screen_configs_init(int realWidth, int realHeight) {
     // DisplayManagerService does not persist or restore that choice.
     int count = 1; // slot 0 is always the real resolution
     for (int i = 0; i < presetScreenConfigCount; i++) {
-        if (presetScreenConfigs[i].Width <= realWidth &&
-            presetScreenConfigs[i].Height <= realHeight &&
-            (presetScreenConfigs[i].Width != realWidth ||
-             presetScreenConfigs[i].Height != realHeight)) {
+        const ScreenConfig &preset = presetScreenConfigs[i];
+        const bool sameAsReal = preset.Width == realWidth && preset.Height == realHeight;
+        const bool fitsReal = preset.Width <= realWidth && preset.Height <= realHeight;
+        if (!sameAsReal && (fitsReal || isMinimumProtectedPreset(i))) {
             count++;
         }
     }
@@ -72,20 +85,20 @@ void screen_configs_init(int realWidth, int realHeight) {
 
     int slot = 1;
     for (int i = 0; i < presetScreenConfigCount; i++) {
-        if (presetScreenConfigs[i].Width == realWidth &&
-            presetScreenConfigs[i].Height == realHeight) {
+        const ScreenConfig &preset = presetScreenConfigs[i];
+        const bool sameAsReal = preset.Width == realWidth && preset.Height == realHeight;
+        const bool fitsReal = preset.Width <= realWidth && preset.Height <= realHeight;
+        if (sameAsReal) {
             ALOGI("skip preset %dx%d: same as real resolution",
-                  presetScreenConfigs[i].Width, presetScreenConfigs[i].Height);
+                  preset.Width, preset.Height);
             continue;
         }
-        if (presetScreenConfigs[i].Width > realWidth ||
-            presetScreenConfigs[i].Height > realHeight) {
+        if (!fitsReal && !isMinimumProtectedPreset(i)) {
             ALOGI("skip preset %dx%d: exceeds real resolution %dx%d",
-                  presetScreenConfigs[i].Width, presetScreenConfigs[i].Height,
-                  realWidth, realHeight);
+                  preset.Width, preset.Height, realWidth, realHeight);
             continue;
         }
-        screenConfigs[slot++] = presetScreenConfigs[i];
+        screenConfigs[slot++] = preset;
     }
     gScreenConfigCount = count;
     ALOGI("screen configs initialized: count=%d real=%dx%d",
@@ -138,4 +151,50 @@ bool screen_config_is_active(bool isPrimary, int active_config, int config) {
         active = defaultConfigIndex;
     }
     return config == active;
+}
+
+bool screen_config_get_size(int config, int *width, int *height) {
+    if (config < 0 || config >= gScreenConfigCount || !screenConfigs) {
+        return false;
+    }
+    // config 0 is the real resolution, the others are deduplicated presets
+    if (screenConfigs[config].Width == 0 || screenConfigs[config].Height == 0) {
+        return false;
+    }
+    *width = screenConfigs[config].Width;
+    *height = screenConfigs[config].Height;
+    return true;
+}
+
+void screen_config_publish_active_size(int width, int height) {
+    // getAttribute() only updates these properties when the active config's
+    // attributes are queried, which is not guaranteed on a config switch.
+    char property[PROPERTY_VALUE_MAX];
+    if (property_get("persist.openfde.width_padding", property, nullptr) > 0)
+        width -= atoi(property);
+    if (property_get("persist.openfde.height_padding", property, nullptr) > 0)
+        height -= atoi(property);
+    property_set("openfde.display_width", std::to_string(width).c_str());
+    property_set("openfde.display_height", std::to_string(height).c_str());
+}
+
+bool screen_config_pick_nearest(int width, int height, int *outWidth, int *outHeight) {
+    if (width <= 0 || height <= 0 || !screenConfigs || gScreenConfigCount <= 0) {
+        return false;
+    }
+    double best = 0;
+    int bestIndex = -1;
+    for (int i = 0; i < gScreenConfigCount; i++) {
+        double rw = (double)screenConfigs[i].Width / width;
+        double rh = (double)screenConfigs[i].Height / height;
+        // Distance of the scale ratio from 1, symmetric for up/down scaling.
+        double d = std::fabs(std::log(rw)) + std::fabs(std::log(rh));
+        if (bestIndex < 0 || d < best) {
+            best = d;
+            bestIndex = i;
+        }
+    }
+    *outWidth = screenConfigs[bestIndex].Width;
+    *outHeight = screenConfigs[bestIndex].Height;
+    return true;
 }

@@ -687,6 +687,22 @@ void Hwc2Device::notifyExternalDisplayEvent(int32_t event) {
     }
 }
 
+void Hwc2Device::setDisplayModeRequestListener(DisplayModeRequestListener listener) {
+    std::lock_guard<std::recursive_mutex> lock(mStateMutex);
+    mDisplayModeRequestListener = std::move(listener);
+}
+
+void Hwc2Device::notifyDisplayModeRequest(int32_t width, int32_t height, float refreshRate) {
+    DisplayModeRequestListener listener;
+    {
+        std::lock_guard<std::recursive_mutex> lock(mStateMutex);
+        listener = mDisplayModeRequestListener;
+    }
+    if (listener) {
+        listener(width, height, refreshRate);
+    }
+}
+
 void Hwc2Device::hotplugEvent(hwc2_display_t displayId, bool connected) {
     int32_t connection = static_cast<int32_t>(
             connected ? HWC2::Connection::Connected : HWC2::Connection::Disconnected);
@@ -822,15 +838,15 @@ void* Hwc2Device::extensionThreadEntry(void* data) {
     sp<OpenfdeDisplay> service = new OpenfdeDisplay(device);
 
     // OpenfdeDisplay implements V1_3::IOpenfdeDisplay (which extends V1_2), so its
-    // HIDL stub is registered under @1.3::IOpenfdeDisplay. HIDL serves the same
+    // HIDL stub is registered under @1.4::IOpenfdeDisplay. HIDL serves the same
     // object to 1.2 clients as well (the AIDL bridge's V1_2::getService() still
     // resolves it via the interface chain), so both the existing 1.2 path and the
     // new 1.3 registerCallback path work. The device manifest must declare
     // vendor.openfde.display@1.3 (in addition to @1.2).
-    sp<::vendor::openfde::display::V1_3::IOpenfdeDisplay> svcV3 = service;
-    status_t status = svcV3->registerAsService();
+    sp<::vendor::openfde::display::V1_4::IOpenfdeDisplay> svcV4 = service;
+    status_t status = svcV4->registerAsService();
     if (status != OK) {
-        ALOGE("Could not register service for Openfde Display HAL @1.3 (%d / 0x%x).",
+        ALOGE("Could not register service for Openfde Display HAL @1.4 (%d / 0x%x).",
               status, status);
         goto shutdown;
     }

@@ -119,6 +119,20 @@ void find_primary(struct display *d) {
 }
 
 
+// Called on the dispatch thread when an output reports new mode/size data.
+static void output_geometry_changed(struct output *out) {
+    struct display *d = out->display;
+    if (!d || !d->output_ready)
+        return;
+    find_primary(d);
+    if (d->primary != out)
+        return;
+    d->output_dirty = true;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    d->target_request_ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
+}
+
 static void xdg_output_logical_position(void *data, struct zxdg_output_v1 *xdg_output,
                                         int32_t x, int32_t y) {
     ALOGW("xdg_output_logical_position logical_x: %d, logical_y: %d", x, y);
@@ -140,6 +154,7 @@ static void xdg_output_done(void *data, struct zxdg_output_v1 *xdg_output) {
     (void)xdg_output;
     struct output *out = (struct output *)data;
     out->done = 1;
+    output_geometry_changed(out);
 }
 
 static void xdg_output_name(void *data, struct zxdg_output_v1 *xdg_output,
@@ -460,8 +475,8 @@ void choose_width_height(struct display* display, int32_t hint_width, int32_t hi
         height = atoi(property);
     }
 
-    display->width = width;
-    display->height = height;
+    display->surface_width = width;
+    display->surface_height = height;
 }
 
 static void
@@ -478,7 +493,7 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
 		return;
 	}
 
-    if (!display->width || !display->height) {
+    if (!display->surface_width || !display->surface_height) {
         choose_width_height(display, width, height);
         if (!display->isMaximized)
             xdg_toplevel_unset_maximized(window->xdg_toplevel);
@@ -534,7 +549,7 @@ shell_surface_configure(void *data, struct wl_shell_surface *, uint32_t, int32_t
 		return;
 	}
 
-    if (!display->width || !display->height) {
+    if (!display->surface_width || !display->surface_height) {
         choose_width_height(display, width, height);
     }
 }
@@ -608,6 +623,12 @@ static void fractional_scale_handle_preferred_scale(void *data, struct wp_fracti
     if(display->scale != scale){
         display->scale = scale;
         display->locally_calculated_scale = scale;
+        wl_update_scale(display);
+        {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            display->target_request_ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
+        }
         ALOGW("fractional_scale_handle_preferred_scale display->scale: %f", display->scale);
         display->preferred_scale = true;
     }
@@ -635,7 +656,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
     window->bg_surface = NULL;
     window->bg_subsurface = NULL;
 
-    bool calibrating = !display->height || !display->width;
+    bool calibrating = !display->surface_height || !display->surface_width;
 
     if (display->wm_base) {
         window->xdg_surface =
@@ -648,7 +669,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
         window->xdg_toplevel = xdg_surface_get_toplevel(window->xdg_surface);
         assert(window->xdg_toplevel);
         xdg_toplevel_add_listener(window->xdg_toplevel, &xdg_toplevel_listener, window);
-        if (display->isMaximized || !display->height || !display->width)
+        if (display->isMaximized || !display->surface_height || !display->surface_width)
             xdg_toplevel_set_maximized(window->xdg_toplevel);
         const hidl_string appID_hidl(appID);
         hidl_string appName_hidl(appID);
@@ -675,7 +696,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
 
         wl_shell_surface_add_listener(window->shell_surface, &shell_surface_listener, window);
         wl_shell_surface_set_toplevel(window->shell_surface);
-        if (display->isMaximized || !display->height || !display->width)
+        if (display->isMaximized || !display->surface_height || !display->surface_width)
             wl_shell_surface_set_maximized(window->shell_surface, display->output);
         const hidl_string appID_hidl(appID);
         hidl_string appName_hidl(appID);
@@ -706,10 +727,10 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
     if (calibrating) {
         // If we did not receive a window size from the compositor we have to fall back to using the whole output size
         // At the time of writing this happens on wlroots compositors
-        if (!display->height)
-            display->height = display->full_height / display->scale;
-        if (!display->width)
-            display->width = display->full_width / display->scale;
+        if (!display->surface_height)
+            display->surface_height = display->full_height / display->scale;
+        if (!display->surface_width)
+            display->surface_width = display->full_width / display->scale;
     }
 
     // No subsurface background for us!
@@ -747,19 +768,19 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
     if (display->viewporter) {
         window->bg_viewport = wp_viewporter_get_viewport(display->viewporter, surface);
         wp_viewport_set_source(window->bg_viewport, wl_fixed_from_int(0), wl_fixed_from_int(0), wl_fixed_from_int(1), wl_fixed_from_int(1));
-        wp_viewport_set_destination(window->bg_viewport, display->width, display->height);
-        ALOGE("create_window bg_viewport width: %d, height: %d", display->width,display->height);
+        wp_viewport_set_destination(window->bg_viewport, display->surface_width, display->surface_height);
+        ALOGE("create_window bg_viewport width: %d, height: %d", display->surface_width, display->surface_height);
     }
 
     if (display->wm_base)
-        xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->width, display->height);
+        xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->surface_width, display->surface_height);
 
     struct wl_region *region = wl_compositor_create_region(display->compositor);
     if (color.a == 0) {
         wl_surface_set_input_region(surface, region);
     }
     if (color.a == 255) {
-        wl_region_add(region, 0, 0, display->width, display->height);
+        wl_region_add(region, 0, 0, display->surface_width, display->surface_height);
         wl_surface_set_opaque_region(surface, region);
     }
     wl_region_destroy(region);
@@ -919,10 +940,8 @@ pointer_handle_motion(void *data, struct wl_pointer *,
         return;
     x = wl_fixed_to_int(sx);
     y = wl_fixed_to_int(sy);
-    if (display->scale != 1) {
-        x = int(x * display->scale);
-        y = int(y * display->scale);
-    }
+    x = int(x * display->wl_to_aosp_scale_x);
+    y = int(y * display->wl_to_aosp_scale_y);
     x += display->layers[display->pointer_surface].x;
     y += display->layers[display->pointer_surface].y;
 
@@ -1215,10 +1234,8 @@ touch_handle_down(void *data, struct wl_touch *,
     }
     x = wl_fixed_to_int(x_w);
     y = wl_fixed_to_int(y_w);
-    if (display->scale != 1) {
-        x = int(x * display->scale);
-        y = int(y * display->scale);
-    }
+    x = int(x * display->wl_to_aosp_scale_x);
+    y = int(y * display->wl_to_aosp_scale_y);
     x += display->layers[surface].x;
     y += display->layers[surface].y;
 
@@ -1265,10 +1282,8 @@ touch_handle_motion(void *data, struct wl_touch *,
     }
     x = wl_fixed_to_int(x_w);
     y = wl_fixed_to_int(y_w);
-    if (display->scale != 1) {
-        x = int(x * display->scale);
-        y = int(y * display->scale);
-    }
+    x = int(x * display->wl_to_aosp_scale_x);
+    y = int(y * display->wl_to_aosp_scale_y);
     x += display->layers[display->touch_surfaces[id]].x;
     y += display->layers[display->touch_surfaces[id]].y;
 
@@ -1778,7 +1793,7 @@ output_handle_done(void *data, struct wl_output *)
 
     struct output *out = (struct output *)data;
     out->done = 1;
-
+    output_geometry_changed(out);
 }
 
 static void
@@ -2005,10 +2020,8 @@ tablet_tool_motion(void *data, struct zwp_tablet_tool_v2 *,
     }
     x = wl_fixed_to_int(x_w);
     y = wl_fixed_to_int(y_w);
-    if (display->scale != 1) {
-        x = int(x * display->scale);
-        y = int(y * display->scale);
-    }
+    x = int(x * display->wl_to_aosp_scale_x);
+    y = int(y * display->wl_to_aosp_scale_y);
     x += display->layers[display->tablet_surface].x;
     y += display->layers[display->tablet_surface].y;
 
@@ -2225,6 +2238,7 @@ registry_handle_global(void *data, struct wl_registry *registry,
         ALOGE("wl_output version: %d",version);
         struct output *out = &d->outputs[d->num_outputs++];
         out->registry_id = id;
+        out->display = d;
         out->wl_output = (struct wl_output*)wl_registry_bind(registry, id, &wl_output_interface, std::min(version, 3U));
         wl_output_add_listener(out->wl_output, &output_listener, out);
 
@@ -2448,6 +2462,9 @@ create_display(const char *gralloc, int target)
     }
 
     ALOGW("display->full_width: %d, display->full_height: %d", display->full_width, display->full_height);
+    display->width = display->full_width;
+    display->height = display->full_height;
+    wl_update_scale(display);
 
     // HWC 1.4: build the screen configuration table and remember which slot
     // matches the real resolution. The table is process-global, so only the
@@ -2465,6 +2482,7 @@ create_display(const char *gralloc, int target)
     display->gesture_scale = 160;
     sim_init_timer();
     sim_set_display(display);
+    display->output_ready = true;
     return display;
 }
 

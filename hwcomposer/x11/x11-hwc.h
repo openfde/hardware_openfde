@@ -38,6 +38,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
+#include <atomic>
+#include <cmath>
+#include <cstring>
 #include <stdbool.h>
 #include <assert.h>
 #include <unistd.h>
@@ -201,14 +204,33 @@ struct display {
 
     int width;
     int height;
+    // full_*: real physical resolution of the monitor (RandR output mode).
+    // virtual_*: logical size of the monitor in the X11 desktop (RandR CRTC),
+    // which differs from full_* under X11 fractional scaling (e.g. a 1920x1080
+    // panel is 3840x2160 when another screen runs at 2x). X11 windows and
+    // pointer events live in the virtual size; AOSP keeps width x height.
     int full_width;
     int full_height;
+    int virtual_width = 0;
+    int virtual_height = 0;
+    // Forward maps Android/AOSP coordinates to the X11 fullscreen window.
+    // Reverse maps X11 input coordinates back to Android/AOSP.
+    double aosp_to_x11_scale_x = 1.0;
+    double aosp_to_x11_scale_y = 1.0;
+    double x11_to_aosp_scale_x = 1.0;
+    double x11_to_aosp_scale_y = 1.0;
     int refresh;
     uint32_t active_config;
     uint32_t *formats;
     int formats_count;
     std::map<uint32_t, std::vector<uint64_t>> modifiers;
     bool geo_changed;
+    // Set by the X event thread after a RandR change; present() then reapplies
+    // the Xlib scale transforms, since Xlib is only used from the present thread.
+    std::atomic<bool> window_scale_dirty{false};
+    // Monotonic ms of the last RandR change (0 = none pending). present()
+    // publishes the target AOSP resolution once it stays quiet for a while.
+    std::atomic<int64_t> target_request_ms{0};
     std::map<buffer_handle_t, struct buffer *> buffer_map;
     std::array<uint8_t, 239> keysDown;
 
@@ -305,6 +327,35 @@ struct window {
 
 // The HWC 1.4 screen-configuration table (ScreenConfig / screenConfigs /
 // gScreenConfigCount / screen_configs_* ) lives in ../common/screen_config.h.
+
+// Uses bilinear for every AOSP<->window stretch. Convolution filters are
+// evaluated on the CPU by the X server and make the system stutter, so
+// downscaling intentionally does not switch to them.
+static inline void
+x11_set_scale_filter(Display *dpy, Picture pic, double, double)
+{
+    XRenderSetPictureFilter(dpy, pic, FilterBilinear, NULL, 0);
+}
+
+void x11_apply_window_scale(struct display *display, struct window *window);
+
+// Recomputes the AOSP<->X11 scale factors between an AOSP display of
+// aosp_w x aosp_h and the fullscreen window (the virtual monitor size,
+// falling back to the physical size).
+static inline void
+x11_update_scale(struct display *display, int aosp_w, int aosp_h)
+{
+    if (display->virtual_width <= 0) display->virtual_width = display->full_width;
+    if (display->virtual_height <= 0) display->virtual_height = display->full_height;
+    if (display->virtual_width <= 0) display->virtual_width = aosp_w;
+    if (display->virtual_height <= 0) display->virtual_height = aosp_h;
+    const int x11_w = display->virtual_width;
+    const int x11_h = display->virtual_height;
+    display->aosp_to_x11_scale_x = aosp_w > 0 ? (double)x11_w / aosp_w : 1.0;
+    display->aosp_to_x11_scale_y = aosp_h > 0 ? (double)x11_h / aosp_h : 1.0;
+    display->x11_to_aosp_scale_x = x11_w > 0 ? (double)aosp_w / x11_w : 1.0;
+    display->x11_to_aosp_scale_y = x11_h > 0 ? (double)aosp_h / x11_h : 1.0;
+}
 
 void
 handle_relative_motion(void *data, struct zwp_relative_pointer_v1*,
