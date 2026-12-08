@@ -225,6 +225,55 @@ class X11Backend : public Hwc2Backend {
     pthread_t mEventThreadSecondary = 0;
 };
 
+static xcb_cursor_t g_empty_cursor = XCB_NONE;
+static Display *g_empty_cursor_dpy = nullptr;
+static xcb_cursor_t ensure_empty_cursor(struct display *display) {
+    if (!display || !display->xcbconnection || !display->xcbscreen)
+        return XCB_NONE;
+    if (g_empty_cursor != XCB_NONE && g_empty_cursor_dpy == display->x11display)
+        return g_empty_cursor;
+
+    xcb_connection_t *c = display->xcbconnection;
+    xcb_window_t root = display->xcbscreen->root;
+
+    xcb_pixmap_t src = xcb_generate_id(c);
+    xcb_pixmap_t mask = xcb_generate_id(c);
+    xcb_gcontext_t gc = xcb_generate_id(c);
+    xcb_cursor_t cid = xcb_generate_id(c);
+
+    xcb_create_pixmap(c, 1, src, root, 1, 1);
+    xcb_create_pixmap(c, 1, mask, root, 1, 1);
+
+    xcb_create_gc(c, gc, mask, 0, NULL);
+
+    uint8_t zero = 0;
+    xcb_put_image(c, XCB_IMAGE_FORMAT_XY_BITMAP, mask, gc, 1, 1, 0, 0, 0, 1, 1, &zero);
+    xcb_put_image(c, XCB_IMAGE_FORMAT_XY_BITMAP, src, gc, 1, 1, 0, 0, 0, 1, 1, &zero);
+
+    xcb_create_cursor(c, cid, src, mask, 0, 0, 0, 0, 0, 0, 0, 0);
+
+    xcb_free_gc(c, gc);
+    xcb_free_pixmap(c, src);
+    xcb_free_pixmap(c, mask);
+    xcb_flush(c);
+
+    g_empty_cursor = cid;
+    g_empty_cursor_dpy = display->x11display;
+    ALOGI("empty cursor created via xcb: 0x%x (transparent 1x1)", cid);
+    return cid;
+}
+
+static bool x11_hide_cursor(struct display *display, xcb_window_t win) {
+    if (!display || !display->xcbconnection || !win)
+        return false;
+    xcb_cursor_t cur = ensure_empty_cursor(display);
+    if (cur == XCB_NONE)
+        return false;
+    xcb_change_window_attributes(display->xcbconnection, win, XCB_CW_CURSOR, &cur);
+    xcb_flush(display->xcbconnection);
+    return true;
+}
+
 Cursor create_empty_cursor(Display *display, Window root) {
     // Create a 1x1 empty pixmap (transparent)
     Pixmap empty_pixmap = XCreatePixmap(display, root, 1, 1, 1);
@@ -263,11 +312,20 @@ void X11Backend::setCustomCursor(struct display* disp, Picture xpicture, int hot
 
     if(!xpicture){
         ALOGE("error xpicture is null");
-        Cursor empty_cursor = create_empty_cursor(disp->x11display, disp->xcbscreen->root);
-        std::scoped_lock lock(disp->windowsMutex);
-        for (auto it = windows.begin(); it != windows.end(); it++) {
-            if (it->second){
-                XDefineCursor(disp->x11display, it->second->xcbwindow, empty_cursor);
+        if (mIsNvidia) {
+            std::scoped_lock lock(disp->windowsMutex);
+            for (auto it = windows.begin(); it != windows.end(); it++) {
+                if (it->second) {
+                    x11_hide_cursor(disp, it->second->xcbwindow);
+                }
+             }
+        } else {
+            Cursor empty_cursor = create_empty_cursor(disp->x11display, disp->xcbscreen->root);
+            std::scoped_lock lock(disp->windowsMutex);
+            for (auto it = windows.begin(); it != windows.end(); it++) {
+                if (it->second){
+                    XDefineCursor(disp->x11display, it->second->xcbwindow, empty_cursor);
+                }
             }
         }
         return;
@@ -500,6 +558,9 @@ void* X11Backend::produceBGRA8888(struct display* disp,
 #define GBM_FORMAT_ABGR8888	__gbm_fourcc_code('A', 'B', '2', '4') /* [31:0] A:B:G:R 8:8:8:8 little endian */
 #define GBM_FORMAT_XRGB8888	__gbm_fourcc_code('X', 'R', '2', '4') /* [31:0] x:R:G:B 8:8:8:8 little endian */
 #define GBM_FORMAT_XBGR8888	__gbm_fourcc_code('X', 'B', '2', '4') /* [31:0] x:B:G:R 8:8:8:8 little endian */
+#define GBM_FORMAT_RGB565      __gbm_fourcc_code('R', 'G', '1', '6') /* [15:0] R:G:B 5:6:5 little endian */
+#define GBM_FORMAT_RGB888      __gbm_fourcc_code('R', 'G', '2', '4') /* [23:0] R:G:B little endian */
+#define GBM_FORMAT_BGR888      __gbm_fourcc_code('B', 'G', '2', '4') /* [23:0] B:G:R little endian */
 
 #define DRI3_MAX_X_MODIFIERS 32
 static uint64_t s_dri3_x_modifiers[DRI3_MAX_X_MODIFIERS];
@@ -708,6 +769,9 @@ static void dri3PublishModifiersToGralloc(struct display *display) {
         GBM_FORMAT_ABGR8888,
         GBM_FORMAT_XRGB8888,
         GBM_FORMAT_XBGR8888,
+        GBM_FORMAT_RGB888,
+        GBM_FORMAT_BGR888,
+        GBM_FORMAT_RGB565,
     };
     const int nformats = (int)(sizeof(kFormats) / sizeof(kFormats[0]));
 
