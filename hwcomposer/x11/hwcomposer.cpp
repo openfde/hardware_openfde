@@ -310,6 +310,8 @@ void X11Backend::setCustomCursor(struct display* disp, Picture xpicture, int hot
     if (!disp)
        return;
 
+    Cursor previous = disp->current_cursor;
+
     if(!xpicture){
         ALOGE("error xpicture is null");
         if (mIsNvidia) {
@@ -319,8 +321,10 @@ void X11Backend::setCustomCursor(struct display* disp, Picture xpicture, int hot
                     x11_hide_cursor(disp, it->second->xcbwindow);
                 }
              }
+            disp->current_cursor = None1;
         } else {
             Cursor empty_cursor = create_empty_cursor(disp->x11display, disp->xcbscreen->root);
+            disp->current_cursor = empty_cursor;
             std::scoped_lock lock(disp->windowsMutex);
             for (auto it = windows.begin(); it != windows.end(); it++) {
                 if (it->second){
@@ -328,6 +332,8 @@ void X11Backend::setCustomCursor(struct display* disp, Picture xpicture, int hot
                 }
             }
         }
+        if (previous != None1)
+            XFreeCursor(disp->x11display, previous);
         return;
     }
 
@@ -336,11 +342,16 @@ void X11Backend::setCustomCursor(struct display* disp, Picture xpicture, int hot
     if(cursor == None1){
         return;
     }
+    disp->current_cursor = cursor;
+
     std::scoped_lock lock(disp->windowsMutex);
     for (auto it = windows.begin(); it != windows.end(); it++) {
         if (it->second){
             XDefineCursor(disp->x11display, it->second->xcbwindow, cursor);
         }
+    }
+    if (previous != None1 && previous != cursor) {
+        XFreeCursor(disp->x11display, previous);
     }
 }
 
@@ -366,7 +377,7 @@ bool X11Backend::updateCursorSurface(struct display* disp, Hwc2Layer& layer,
 
     // The cursor layer is not participating in SurfaceFlinger GPU compositing
     int64_t mouse_icon_addr = property_get_int64("fde.mouse_icon_addr", 0);
-    if (disp->mouse_icon_addr != mouse_icon_addr) {
+    if (disp->mouse_icon_addr != mouse_icon_addr || mIsNvidia) {
         disp->mouse_icon_addr = mouse_icon_addr;
         disp->additional_refresh_cursor_times = 0;
         eraseCursorLayerBuffer(disp, layer.buffer());
