@@ -366,7 +366,7 @@ bool X11Backend::updateCursorSurface(struct display* disp, Hwc2Layer& layer,
 
     // The cursor layer is not participating in SurfaceFlinger GPU compositing
     int64_t mouse_icon_addr = property_get_int64("fde.mouse_icon_addr", 0);
-    if (disp->mouse_icon_addr != mouse_icon_addr) {
+    if (disp->mouse_icon_addr != mouse_icon_addr || mIsNvidia) {
         disp->mouse_icon_addr = mouse_icon_addr;
         disp->additional_refresh_cursor_times = 0;
         eraseCursorLayerBuffer(disp, layer.buffer());
