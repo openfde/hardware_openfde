@@ -966,11 +966,6 @@ pointer_handle_motion(void *data, struct wl_pointer *,
         SIM_ADD_EVENT(EV_SYN, SYN_REPORT, 0);
         display->ptrPrvX = x;
         display->ptrPrvY = y;
-        bool near_bord = x <= 10 || y <= 10 || x >= display->width - 10 || y >= display->height - 10;
-        if (property_get_bool("fde.inject_as_touch", false)
-                && property_get_bool("fde.click_as_touch", false) && !near_bord) {
-            return;
-        }
 
         res = write(display->input_fd[INPUT_POINTER], &event, sizeof(event));
         if (res < sizeof(event))
@@ -1018,10 +1013,6 @@ handle_relative_motion(void *data, struct zwp_relative_pointer_v1*,
         acc_x -= (int)acc_x;
         acc_y -= (int)acc_y;
 
-        if (property_get_bool("fde.inject_as_touch", false)
-                && property_get_bool("fde.click_as_touch", false)) {
-            return;
-        }
         res = write(display->input_fd[INPUT_POINTER], &event, sizeof(event));
         if (res < sizeof(event))
             ALOGE("Failed to write event for InputFlinger: %s", strerror(errno));
