@@ -1020,14 +1020,6 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
         }
         display->ptrPrvX = x;
         display->ptrPrvY = y;
-        // Only suppress INPUT_POINTER motion when mouse clicks are also simulated as touch
-        // (fde.click_as_touch=true). When click_as_touch is false, mouse button events still go
-        // through INPUT_POINTER, so motion updates must keep flowing to avoid stale cursor
-        // coordinates and spurious drag lines between clicks.
-        if (property_get_bool("fde.inject_as_touch", false)
-                && property_get_bool("fde.click_as_touch", false)) {
-            return;
-        }
 
         ALOGD("on_motion_notify write INPUT_POINTER, relx: %f, rely: %f", relx, rely);
         res = write(display->input_fd[INPUT_POINTER], &event, sizeof(event));
