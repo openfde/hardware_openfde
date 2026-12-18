@@ -1,0 +1,10 @@
+package vendor.openfde.display@1.5;
+
+import vendor.openfde.display@1.4::IOpenfdeDisplayCallback;
+
+interface IOpenfdeDisplayCallback extends @1.4::IOpenfdeDisplayCallback {
+    // HWC reports the X11 external display's topology relative to the primary
+    // display. position: 1=left, 2=right, 3=top, 4=bottom. HWC debounces
+    // RandR events and only reports the settled layout.
+    oneway onDisplayTopologyChanged(int32_t position);
+};
