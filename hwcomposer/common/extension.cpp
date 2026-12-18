@@ -36,8 +36,13 @@ OpenfdeDisplay::OpenfdeDisplay(Hwc2Device *device)
             sp<IOpenfdeDisplayCallbackV1_3> cb;
             {
                 std::lock_guard<std::mutex> l(mCallbackMutex);
-                cb = mCallbackV14 != nullptr ? sp<IOpenfdeDisplayCallbackV1_3>(mCallbackV14)
-                                             : mCallback;
+                if (mCallbackV15 != nullptr) {
+                    cb = mCallbackV15;
+                } else if (mCallbackV14 != nullptr) {
+                    cb = mCallbackV14;
+                } else {
+                    cb = mCallback;
+                }
             }
             if (cb != nullptr) {
                 ALOGI("callbck onExternalDisplayEvent called");
@@ -48,15 +53,29 @@ OpenfdeDisplay::OpenfdeDisplay(Hwc2Device *device)
         });
     mDevice->setDisplayModeRequestListener(
         [this](int32_t width, int32_t height, float refreshRate) {
-            sp<IOpenfdeDisplayCallback> cb;
+            sp<IOpenfdeDisplayCallbackV1_4> cb;
             {
                 std::lock_guard<std::mutex> l(mCallbackMutex);
-                cb = mCallbackV14;
+                cb = mCallbackV15 != nullptr ? sp<IOpenfdeDisplayCallbackV1_4>(mCallbackV15)
+                                             : mCallbackV14;
             }
             if (cb != nullptr) {
                 cb->onDisplayModeRequest(width, height, refreshRate);
             } else {
-                ALOGW("onDisplayModeRequest: no 1.4 callback registered");
+                ALOGW("onDisplayModeRequest: no 1.4+ callback registered");
+            }
+        });
+    mDevice->setDisplayTopologyListener(
+        [this](int32_t position) {
+            sp<IOpenfdeDisplayCallback> cb;
+            {
+                std::lock_guard<std::mutex> l(mCallbackMutex);
+                cb = mCallbackV15;
+            }
+            if (cb != nullptr) {
+                cb->onDisplayTopologyChanged(position);
+            } else {
+                ALOGW("onDisplayTopologyChanged: no 1.5 callback registered");
             }
         });
 }
@@ -169,9 +188,27 @@ Return<void> OpenfdeDisplay::registerCallback(const sp<IOpenfdeDisplayCallbackV1
 }
 
 // Methods from ::vendor::openfde::display::V1_4::IOpenfdeDisplay follow.
-Return<void> OpenfdeDisplay::registerCallback_1_4(const sp<IOpenfdeDisplayCallback> &cb) {
+Return<void> OpenfdeDisplay::registerCallback_1_4(
+        const sp<IOpenfdeDisplayCallbackV1_4> &cb) {
     std::lock_guard<std::mutex> l(mCallbackMutex);
     mCallbackV14 = cb;
+    return ::android::hardware::Void();
+}
+
+// Methods from ::vendor::openfde::display::V1_5::IOpenfdeDisplay follow.
+Return<void> OpenfdeDisplay::registerCallback_1_5(
+        const sp<IOpenfdeDisplayCallback> &cb) {
+    {
+        std::lock_guard<std::mutex> l(mCallbackMutex);
+        mCallbackV15 = cb;
+    }
+    // Replay the last settled topology so a client registering late (e.g. after
+    // an early RandR publish before this callback existed) immediately learns
+    // the current layout, without DMS polling any property.
+    const int32_t last = mDevice ? mDevice->getLastTopologyPosition() : 0;
+    if (last != 0 && cb != nullptr) {
+        cb->onDisplayTopologyChanged(last);
+    }
     return ::android::hardware::Void();
 }
 

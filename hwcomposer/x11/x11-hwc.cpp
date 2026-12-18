@@ -62,6 +62,7 @@
 #include <hardware/gralloc.h>
 #include <log/log.h>
 #include <thread>
+#include <chrono>
 
 #define ATRACE_TAG ATRACE_TAG_GRAPHICS
 #include <cutils/trace.h>
@@ -120,6 +121,17 @@ static std::atomic<bool> g_android_external_display_open{false};
 // 事件线程上,per-display 的 mouse_left_btn_pressed 无法可靠描述一次拖动。
 static std::atomic<bool> g_left_button_dragging{false};
 
+// Topology debounce: RandR emits a burst of events while the user drags a
+// monitor. Each recompute bumps a generation counter and schedules a delayed
+// publish; only the last scheduled task (stable after TOPOLOGY_DEBOUNCE_MS)
+// actually publishes. A drag crossing both x and y boundaries thus results in
+// exactly one callback.
+static std::atomic<int> g_topology_generation{0};
+// Written from the debounce threads (which outlive the RandR callback), so the
+// "last published" value must be atomic too.
+static std::atomic<int32_t> g_published_topology_position{0};
+static const int TOPOLOGY_DEBOUNCE_MS = 180;
+
 static double relx = 0;
 static double rely = 0;
 static double prev_relx = 0;
@@ -131,10 +143,35 @@ static double prev_rely = 0;
 
 static int find_argb_visual(struct display *display) ;
 
+// One atomic read of active monitor geometry + primary index, sorted by x.
+// Used for the stability guard, decision-level PRIMARY/EXTERNAL target
+// selection, direction publishing and retry bookkeeping. It is NOT the source
+// of final window geometry or fullscreen hint: apply_placement_locked() re-reads
+// RandR on the owning display thread and set_fullscreen_on_monitor() re-reads
+// primary at hint time (HEAD semantics).
+struct TopologySnapshot {
+    struct Monitor {
+        int x = 0, y = 0;
+        int width = 0, height = 0;           // logical (XCB CRTC, may be scaled)
+        int phys_width = 0, phys_height = 0; // physical (mode size)
+        bool is_primary = false;
+    };
+    Monitor monitors[16];
+    int count = 0;
+    int primary_index = 0;   // index into monitors[] after x-sort; 0 if none found
+};
+
 static int get_primary_monitor_index(struct display *display);
-static void set_fullscreen_on_monitor(struct display *display, xcb_window_t win, int monitor_index);
+static bool collect_topology_snapshot(struct display *display, TopologySnapshot *out);
+// Decision-level target selection from ONE snapshot: PRIMARY takes the real
+// primary, EXTERNAL takes the first non-primary. Final geometry and fullscreen
+// hint are re-read in apply_placement_locked() on each display's own thread.
+static int monitor_index_for(const TopologySnapshot *snap, int display_type);
+static void set_fullscreen_on_monitor(struct display *display, xcb_window_t win,
+                                      int monitor_index);
 static bool get_monitor_info(struct display *display, int monitor_index);
-static void publish_external_display_position(struct display *display);
+static void publish_external_display_position(struct display *display,
+                                              const TopologySnapshot *provided = nullptr);
 
 void
 destroy_buffer(struct display * display ,struct buffer* buf) {
@@ -960,12 +997,16 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
 
         int inject_relx = (int)relx;
         int inject_rely = (int)rely;
+        // 外部屏相对主屏的方向由 x11 HWC 写入,Android 拓扑已按同一值
+        // 重排。水平布局推 REL_X,垂直布局推 REL_Y,符号必须与拓扑一致。
+        // 提到 cross_enabled 块外,拖动期间的 REL_Y 限幅也需要 vertical。
+        char pos_prop[PROPERTY_VALUE_MAX] = {0};
+        property_get("openfde.external_position", pos_prop, "right");
+        const bool vertical = (strcmp(pos_prop, "top") == 0
+                           || strcmp(pos_prop, "bottom") == 0);
+        const bool external_positive = (strcmp(pos_prop, "right") == 0
+                                    || strcmp(pos_prop, "bottom") == 0);
         if (cross_enabled) {
-            // 外部屏在左还是在右,由 x11 HWC 在打开外部屏时写入。Android
-            // 拓扑已按同一 property 重排,强推方向必须与之保持一致。
-            char pos_prop[PROPERTY_VALUE_MAX] = {0};
-            property_get("openfde.external_position", pos_prop, "right");
-            const bool external_on_right = (strcmp(pos_prop, "left") != 0);
             const bool phys_on_primary = (display->display_type == HWC_DISPLAY_PRIMARY);
             const bool android_on_primary = (property_get_int32("fde.last_display_id", 0) == 0);
 
@@ -973,27 +1014,39 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
                 // 跨屏首帧的局部差值是"从上一屏边缘跳到本屏边缘"的假位移,
                 // 用恰好越过边缘的小位移替代,确保 unconsumedDelta 方向正确。
                 const bool entering_external = !phys_on_primary;
-                const bool move_right = external_on_right ? entering_external : !entering_external;
-                inject_relx = move_right ? 8 : -8;
-                inject_rely = 0;
+                const bool move_positive = external_positive ? entering_external : !entering_external;
+                if (vertical) {
+                    inject_rely = move_positive ? 8 : -8;
+                    inject_relx = 0;
+                } else {
+                    inject_relx = move_positive ? 8 : -8;
+                    inject_rely = 0;
+                }
                 g_cross_pending = false;
-                ALOGI("x11 cross first frame: entering %s, external_on_right=%d, relx=%d",
-                      entering_external ? "external" : "primary", external_on_right, inject_relx);
+                ALOGI("x11 cross first frame: entering %s, pos=%s, axis=%s, delta=%d",
+                      entering_external ? "external" : "primary", pos_prop,
+                      vertical ? "Y" : "X", vertical ? inject_rely : inject_relx);
             }
             // 分叉兜底:物理屏与 Android 焦点屏不一致时,在同批事件里叠加
-            // 一个大 REL_X,逼 InputFlinger 沿真实方向切屏。ABS 恒为本屏局部
+            // 一个大位移,逼 InputFlinger 沿真实方向切屏。ABS 恒为本屏局部
             // 坐标,切屏后的落点由同批/后续 ABS 精确纠正。
             // 帧数上限防止某个异常 fde.last_display_id(例如 7)导致一直推。
             if (g_cross_boost_frames > 0 && phys_on_primary != android_on_primary
                     && !g_left_button_dragging.load()) {
                 const bool push_to_external = !phys_on_primary;
-                const bool push_right = external_on_right ? push_to_external : !push_to_external;
-                inject_relx += push_right ? 4500 : -4500;
+                const bool push_positive = external_positive ? push_to_external : !push_to_external;
+                const int boost = push_positive ? 4500 : -4500;
+                if (vertical) {
+                    inject_rely += boost;
+                } else {
+                    inject_relx += boost;
+                }
                 g_cross_boost_frames--;
-                ALOGI("x11 boost cross: phys=%s android=%s relx=%d frames=%d",
+                ALOGI("x11 boost cross: phys=%s android=%s pos=%s axis=%s delta=%d frames=%d",
                       phys_on_primary ? "primary" : "external",
                       android_on_primary ? "primary" : "external",
-                      inject_relx, g_cross_boost_frames);
+                      pos_prop, vertical ? "Y" : "X", vertical ? inject_rely : inject_relx,
+                      g_cross_boost_frames);
             }
         }
         if (g_left_button_dragging.load()) {
@@ -1003,7 +1056,12 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
             int limit = property_get_int32("persist.openfde.drag_rel_limit", 128);
             if (limit <= 0) limit = 128;
             inject_relx = std::max(-limit, std::min(limit, inject_relx));
-            //inject_rely = 0;
+            // 垂直布局(上下拓扑)下强推走 REL_Y,同样需要限幅:±4500 会让
+            // PointerController 反复 setDisplayViewport,窗口上下抖动且松手
+            // 落点错位。水平布局沿用原行为,不对 REL_Y 做处理。
+            if (vertical) {
+                inject_rely = std::max(-limit, std::min(limit, inject_rely));
+            }
         }
 
         SIM_ADD_EVENT(EV_ABS, ABS_X, android_abs_x);
@@ -1274,34 +1332,198 @@ static void x11_apply_size_hints(struct display *display, struct window *window)
                         XCB_ATOM_WM_SIZE_HINTS, 32, sizeof(hints) / 4, &hints);
 }
 
+// Guards the shared placement decision/version and serializes apply execution.
+// Only the PRIMARY event thread subscribes to RandR and decides topology; the
+// EXTERNAL thread reads the version and applies on its own event thread via the
+// self-pipe. The snapshot is used for the stability guard, direction publishing
+// and target selection -- not for final geometry or fullscreen hint.
+// XCB calls stay on each display's owning thread (thread-affine).
+static std::mutex g_topology_recalc_mutex;
+
+// A placement task is only a version marker now. Final monitor, geometry and
+// fullscreen hint are resolved at apply time with a fresh RandR read.
+struct PlacementTask {
+    int version = 0;
+};
+// slot 0 = PRIMARY, slot 1 = EXTERNAL (explicit helper, no enum-value assumption).
+static PlacementTask g_placement_task[2];
+static int g_placement_version = 0;
+
+// A deferred topology decision must never silently disappear: X11 can emit a
+// transient one-CRTC / mirrored state while the primary output is switching,
+// and no further RandR event is guaranteed once the layout settles. The PRIMARY
+// event thread owns the backoff; other threads only raise the request flag.
+static std::atomic<bool> g_topology_recheck_requested{false};
+static std::atomic<int64_t> g_topology_recheck_after_ms{0};
+// A request raised while a decision is running must survive that decision:
+// e.g. a newly created external display may raise it after the snapshot was
+// taken, so the decision that just finished must not clear the new request.
+static std::atomic<uint32_t> g_topology_recheck_seq{0};
+static int g_topology_recheck_backoff = 0;
+static const int TOPOLOGY_RECHECK_BASE_MS = 250;
+static const int TOPOLOGY_RECHECK_MAX_BACKOFF = 3;
+
+static int64_t monotonic_ms_now()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+
+static void request_topology_recheck(int delay_ms)
+{
+    g_topology_recheck_seq.fetch_add(1);
+    g_topology_recheck_after_ms.store(monotonic_ms_now() + delay_ms);
+    g_topology_recheck_requested.store(true);
+    ALOGI("topology re-check requested (delay=%dms)", delay_ms);
+}
+
+static void clear_topology_recheck()
+{
+    g_topology_recheck_requested.store(false);
+    g_topology_recheck_after_ms.store(0);
+    g_topology_recheck_backoff = 0;
+}
+
+void x11_request_topology_recheck()
+{
+    request_topology_recheck(0);
+}
+
+// Set once the external display is fully created, cleared before it is torn
+// down; lets the PRIMARY thread deliver placement tasks through the self-pipe.
+static std::atomic<struct display *> g_external_display{nullptr};
+
+static void apply_placement_locked(struct display *display, const PlacementTask *task);
+
 static void handle_screen_change(struct display *display)
 {
+    const uint32_t recheck_seq = g_topology_recheck_seq.load();
+
     // Let the backend react to monitor topology changes (e.g. auto-close the
     // Android external display when it becomes unsupported). Only the primary
     // display carries the hook, so this always runs on the primary event thread.
+    // This call may destroy the external display and JOIN its event thread;
+    // that thread can itself be waiting on g_topology_recalc_mutex below, so it
+    // must run BEFORE we take the lock (otherwise: deadlock).
     if (display->on_external_unsupported) {
         display->on_external_unsupported(display->external_unsupported_userdata);
     }
 
-    // 1. 重新获取当前 Monitor 信息
-    int monitor_index = (display->display_type == HWC_DISPLAY_EXTERNAL) ? 1 : 0;
+    std::lock_guard<std::mutex> recalc_lock(g_topology_recalc_mutex);
 
-    // 更稳妥：如果是 PRIMARY，查询真正的 Primary；EXTERNAL 选另一个
-    if (display->display_type == HWC_DISPLAY_PRIMARY) {
-        monitor_index = get_primary_monitor_index(display);  // 前面给过的函数
-    } else {
-        int primary = get_primary_monitor_index(display);
-        // 简单策略：选一个不是 primary 的
-        monitor_index = (primary == 0) ? 1 : 0;
-    }
-
-    if (!get_monitor_info(display, monitor_index)) {
-        ALOGE("Failed to re-get monitor info after hotplug");
+    // ONE snapshot, ONE decision for BOTH displays: one version and consistent
+    // decision-level targets. Overlap avoidance comes from single RandR
+    // subscription (only PRIMARY decides) plus the deferred retry below. Final
+    // geometry/hint are re-read in apply_placement_locked(), not from this
+    // snapshot.
+    TopologySnapshot snap;
+    if (!collect_topology_snapshot(display, &snap)) {
+        ALOGE("Failed to collect topology snapshot after hotplug");
+        if (g_android_external_display_open.load()) {
+            request_topology_recheck(TOPOLOGY_RECHECK_BASE_MS);
+        }
         return;
     }
 
-    ALOGI("After hotplug: type=%d → monitor %d, pos=(%d,%d), size=%dx%d",
-          display->display_type, monitor_index,
+    // Switching the primary output makes some X drivers momentarily drop one
+    // CRTC or stack both CRTCs at the same geometry. In either transient state
+    // a placement decision would assign both displays to the same monitor
+    // (monitor_index_for() falls back to primary when count < 2, and identical
+    // geometries look overlapped even on distinct CRTCs) -- exactly the
+    // "both Android screens on one X11 monitor" symptom. Keep the previous,
+    // already separated placement and schedule a guaranteed re-check on the
+    // PRIMARY event thread; a later RandR event is not guaranteed.
+    if (g_android_external_display_open.load()) {
+        bool unsettled = (snap.count < 2);
+        if (!unsettled) {
+            bool same_geometry = true;
+            for (int i = 1; i < snap.count; i++) {
+                if (snap.monitors[i].x != snap.monitors[0].x ||
+                    snap.monitors[i].y != snap.monitors[0].y) {
+                    same_geometry = false;
+                    break;
+                }
+            }
+            unsettled = same_geometry;
+        }
+        if (unsettled) {
+            const int backoff = g_topology_recheck_backoff < TOPOLOGY_RECHECK_MAX_BACKOFF
+                    ? g_topology_recheck_backoff : TOPOLOGY_RECHECK_MAX_BACKOFF;
+            const int delay = TOPOLOGY_RECHECK_BASE_MS * (backoff + 1);
+            g_topology_recheck_backoff = backoff + 1;
+            request_topology_recheck(delay);
+            ALOGW("defer topology decision: transient %d-monitor/mirror state "
+                  "during primary switch (primary=%d); retry in %dms (#%d)",
+                  snap.count, snap.primary_index, delay, g_topology_recheck_backoff);
+            return;
+        }
+    }
+
+    // Do not clear a request that arrived while this decision was being made.
+    if (g_topology_recheck_seq.load() == recheck_seq) {
+        clear_topology_recheck();
+    }
+
+    const int primary = snap.primary_index;
+    const int version = ++g_placement_version;
+    auto fill_task = [&](int slot) {
+        g_placement_task[slot].version = version;
+    };
+
+    int primary_mon = monitor_index_for(&snap, HWC_DISPLAY_PRIMARY);
+    int external_mon = monitor_index_for(&snap, HWC_DISPLAY_EXTERNAL);
+    if (primary_mon < 0 || primary_mon >= snap.count) primary_mon = primary;
+    if (external_mon < 0 || external_mon >= snap.count) external_mon = primary;
+    fill_task(0);
+    fill_task(1);
+
+    ALOGI("topology decision v=%d: primary->monitor %d, external->monitor %d "
+          "(primary=%d, count=%d)",
+          version, primary_mon, external_mon, primary, snap.count);
+
+    // PRIMARY executes on this thread: its XCB connection is thread-affine.
+    apply_placement_locked(display, &g_placement_task[0]);
+
+    // Hand EXTERNAL its half of the SAME decision. 'T' = placement task,
+    // 'E' = exit (see destroy_display); both are drained in event_loop_thread.
+    struct display *ext = g_external_display.load();
+    if (ext && ext != display && ext->event_wakeup_fds[1] >= 0) {
+        const char c = 'T';
+        if (write(ext->event_wakeup_fds[1], &c, 1) < 0) {
+            ALOGW("failed to wake external event thread for placement v=%d", version);
+        }
+    }
+
+    // Publish direction from the same snapshot. framework only listens to the
+    // HWC hook (property polling was removed).
+    publish_external_display_position(display, &snap);
+}
+
+// Called under g_topology_recalc_mutex. Applies one display's half of the shared
+// placement decision. XCB calls stay on the calling (owner) event thread.
+static void apply_placement_locked(struct display *display, const PlacementTask *task)
+{
+    // Restore HEAD behavior at apply time: resolve both the target monitor and
+    // its geometry from a fresh RandR read, then send the fullscreen hint using
+    // the same observation. Mixing a snapshot geometry with a freshly re-read
+    // primary can make the WM move the window to the opposite monitor.
+    int monitor_index;
+    int primary;
+    if (display->display_type == HWC_DISPLAY_PRIMARY) {
+        monitor_index = get_primary_monitor_index(display);
+        primary = monitor_index;
+    } else {
+        primary = get_primary_monitor_index(display);
+        monitor_index = (primary == 0) ? 1 : 0;
+    }
+    if (!get_monitor_info(display, monitor_index)) {
+        ALOGE("apply placement: failed to refresh monitor info, skip moving windows");
+        return;
+    }
+
+    ALOGI("apply placement: type=%d v=%d -> monitor %d, primary=%d, pos=(%d,%d), size=%dx%d",
+          display->display_type, task->version, monitor_index, primary,
           display->primary_x, display->primary_y,
           display->virtual_width, display->virtual_height);
     x11_update_scale(display, display->width, display->height);
@@ -1337,20 +1559,20 @@ static void handle_screen_change(struct display *display)
 
     xcb_flush(display->xcbconnection);
     display->window_scale_dirty = true;
-    {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        display->target_request_ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
-    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    display->target_request_ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
+}
 
-    // 运行时 X11 两屏左右对调后,重新发布外部屏相对主屏的位置。
-    // framework 侧监听该 property 变化并重排 Android DisplayTopology,
-    // 使 Android 主屏/外屏的左右关系与 X11 物理布局保持一致。
-    // 只在 primary display 的事件线程发布:两个 display 都订阅了 RandR,
-    // 会各自走到这里,去重由 publish 内部的 property 比较完成。
-    if (display->display_type == HWC_DISPLAY_PRIMARY) {
-        publish_external_display_position(display);
-    }
+// Invoked on the EXTERNAL event thread when 'T' arrives on its self-pipe.
+static void apply_pending_placement(struct display *display)
+{
+    std::lock_guard<std::mutex> lock(g_topology_recalc_mutex);
+    const int slot = (display->display_type == HWC_DISPLAY_PRIMARY) ? 0 : 1;
+    const PlacementTask &task = g_placement_task[slot];
+    if (task.version <= 0)
+        return;
+    apply_placement_locked(display, &task);
 }
 
 
@@ -1380,13 +1602,63 @@ void *event_loop_thread(void *arg) {
             break;
         }
         if (pfds[1].revents & POLLIN) {
-            char dummy;
-            while (read(display->event_wakeup_fds[0], &dummy, 1) > 0) {}
+            // Self-pipe carries two byte commands:
+            //   'E' = teardown (destroy_display), 'T' = topology placement task
+            //         queued by the PRIMARY event thread (see handle_screen_change).
+            char buf[16];
+            ssize_t n;
+            bool placement_task = false;
+            while ((n = read(display->event_wakeup_fds[0], buf, sizeof(buf))) > 0) {
+                for (ssize_t i = 0; i < n; i++) {
+                    if (buf[i] == 'T') placement_task = true;
+                }
+            }
+            if (placement_task && !display->event_exit) {
+                apply_pending_placement(display);
+            }
             if (display->event_exit) break;
         }
         if (xcb_connection_has_error(connection)) break;
         event = xcb_poll_for_event(connection);
         if (!event) {
+            // A transient topology was deferred earlier, or a new external
+            // display finished initialization. Re-run the decision HERE, on the
+            // PRIMARY event thread: XCB calls are thread-affine, and no further
+            // RandR event is guaranteed after the layout settles.
+            if (display->display_type == HWC_DISPLAY_PRIMARY
+                    && g_topology_recheck_requested.load()
+                    && monotonic_ms_now() >= g_topology_recheck_after_ms.load()) {
+                g_topology_recheck_requested.store(false);
+                ALOGI("running requested topology re-check (deferred backoff=%d)",
+                      g_topology_recheck_backoff);
+                handle_screen_change(display);
+                continue;
+            }
+            // Boot-time topology settle. X11 may finish arranging the dual-monitor
+            // layout before hwcomposer starts, so no RandR event is delivered and
+            // the external-position property can stay unset/stale, breaking
+            // cross-screen input. Run ONE deferred topology publish on the primary
+            // event thread after the layout settles. This deliberately does NOT
+            // move/resize any window (that caused flicker when the placement was
+            // already correct); a real RandR event still goes through
+            // handle_screen_change() and repositions as needed.
+            if (display->display_type == HWC_DISPLAY_PRIMARY
+                    && !display->boot_topology_check_done) {
+                struct timespec now_ts;
+                clock_gettime(CLOCK_MONOTONIC, &now_ts);
+                const int64_t now_ms = now_ts.tv_sec * 1000LL + now_ts.tv_nsec / 1000000;
+                if (display->boot_topology_check_at_ms == 0) {
+                    display->boot_topology_check_at_ms = now_ms;
+                } else if (now_ms - display->boot_topology_check_at_ms >= 1500) {
+                    display->boot_topology_check_done = true;
+                    ALOGI("boot topology self-check: publishing settled X11 topology (no window move)");
+                    TopologySnapshot snap;
+                    if (collect_topology_snapshot(display, &snap)) {
+                        std::lock_guard<std::mutex> topo_lock(g_topology_recalc_mutex);
+                        publish_external_display_position(display, &snap);
+                    }
+                }
+            }
             // No event pending right now (poll timed out, or only the wakeup
             // pipe fired); re-loop to re-check event_exit.
             continue;
@@ -1875,23 +2147,19 @@ bool isStartWithTidSymbols(const std::string& layer_name){
     return !layer_name.empty() && layer_name.find("TID") != std::string::npos;
 }
 
-static void set_fullscreen_on_monitor(struct display *display, xcb_window_t win, int monitor_index)
+static void set_fullscreen_on_monitor(struct display *display, xcb_window_t win,
+                                      int monitor_index)
 {
     xcb_connection_t *conn = display->xcbconnection;
     xcb_window_t root = display->xcbscreen->root;
 
-    // 编号空间转换:调用方传入的 monitor_index 来自 get_monitor_info /
-    // get_primary_monitor_index 的"CRTC 按 x 坐标左→右排序"空间;而 EWMH 规定
-    // _NET_WM_FULLSCREEN_MONITORS 的索引来自 Xinerama。Xorg 的 XRandR→Xinerama
-    // 兼容层把 primary output 排在第一位(mutter 源码明确依赖这一点),所以主屏
-    // 不在最左侧时两套编号不一致:例如主屏在右侧,x-sorted 中它是 1,Xinerama
-    // 中它是 0。若把 x-sorted 的 1 直接发给 WM,它会把窗口搬到它眼中的 1 号屏
-    // ——即左侧扩展屏(窗口尺寸正确却显示在错误的屏上)。转换:Xinerama 0 恒为
-    // primary,非 primary 为 1(本项目恒为双屏,此映射完备)。窗口 root 坐标本身
-    // 已由 xcb_create_window 用 display->primary_x/primary_y 放在正确屏上,这里
-    // 只需保证 fullscreen hint 不再把它拽到错误的屏。
-    int primary = get_primary_monitor_index(display);
-    int xinerama_index = (monitor_index == primary)
+    // Restore the old (tested) semantics: re-read the X11 primary here and
+    // convert the x-sorted monitor index into EWMH/Xinerama numbering with the
+    // primary-first formula. Do not trust a precomputed snapshot index here:
+    // it can disagree with the WM state at the moment the fullscreen hint is
+    // delivered, which makes the window land on the opposite monitor.
+    const int primary = get_primary_monitor_index(display);
+    const int xinerama_index = (monitor_index == primary)
             ? 0
             : (monitor_index < primary ? monitor_index + 1 : monitor_index);
     ALOGI("set_fullscreen_on_monitor: x-sorted=%d primary=%d -> Xinerama=%d",
@@ -2202,15 +2470,16 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
     xcb_map_window(display->xcbconnection, window->xcbwindow);
     ALOGI("xcreate xcb window %s color %d, width %d height %d",appID_title.c_str(),color.a, display->width,display->height);
 
-    //int monitor_index = (display->display_type == HWC_DISPLAY_EXTERNAL) ? 1 : 0;
-    int monitor_index;
-    if (display->display_type == HWC_DISPLAY_PRIMARY) {
-        monitor_index = get_primary_monitor_index(display);  // 真正的主屏
-    } else {
-        // EXTERNAL：选一个非主屏的
-        int primary = get_primary_monitor_index(display);
-        monitor_index = (primary == 0) ? 1 : 0;  // 简单处理：另一个
+    // One snapshot decides both the target monitor and the primary index. The
+    // old code read RandR up to twice here, so during a topology switch it could
+    // pick the primary as both displays' target and overlap the two windows.
+    TopologySnapshot snap;
+    if (!collect_topology_snapshot(display, &snap)) {
+        ALOGW("create_window: no topology snapshot, fallback to monitor 0");
     }
+    const int monitor_index = snap.count
+            ? monitor_index_for(&snap, display->display_type)
+            : 0;
     set_fullscreen_on_monitor(display, window->xcbwindow, monitor_index);
 
     /* Check the XInput extension and get the opcode. */
@@ -2269,100 +2538,6 @@ void enable_auto_repeat(Display *display) {
     XFlush(display);
 }
 
-// 获取真正的 Primary Output 对应的 Monitor 索引
-static int get_primary_monitor_index(struct display *display)
-{
-    xcb_connection_t *conn = display->xcbconnection;
-    xcb_window_t root = display->xcbscreen->root;
-
-    // 1. 拿到 Primary Output
-    xcb_randr_get_output_primary_cookie_t primary_cookie =
-        xcb_randr_get_output_primary(conn, root);
-    xcb_randr_get_output_primary_reply_t *primary_reply =
-        xcb_randr_get_output_primary_reply(conn, primary_cookie, NULL);
-
-    if (!primary_reply || primary_reply->output == XCB_NONE) {
-        free(primary_reply);
-        ALOGW("No primary output, fallback to monitor 0");
-        return 0;
-    }
-
-    xcb_randr_output_t primary_output = primary_reply->output;
-    free(primary_reply);
-
-    // 2. 获取所有 CRTC，找到 Primary 对应的那个，并计算它的索引
-    xcb_randr_get_screen_resources_current_cookie_t res_cookie =
-        xcb_randr_get_screen_resources_current(conn, root);
-    xcb_randr_get_screen_resources_current_reply_t *res_reply =
-        xcb_randr_get_screen_resources_current_reply(conn, res_cookie, NULL);
-    if (!res_reply) {
-        return 0;
-    }
-
-    xcb_randr_crtc_t *crtcs = xcb_randr_get_screen_resources_current_crtcs(res_reply);
-    int ncrtc = xcb_randr_get_screen_resources_current_crtcs_length(res_reply);
-
-    // 收集有效 Monitor，并记录哪个是 Primary
-    struct MonitorInfo {
-        int x, y, width, height;
-        bool is_primary;
-    } monitors[16];
-    int count = 0;
-    int primary_idx = 0;
-
-    for (int i = 0; i < ncrtc && count < 16; i++) {
-        xcb_randr_get_crtc_info_cookie_t c_cookie =
-            xcb_randr_get_crtc_info(conn, crtcs[i], XCB_CURRENT_TIME);
-        xcb_randr_get_crtc_info_reply_t *c_info =
-            xcb_randr_get_crtc_info_reply(conn, c_cookie, NULL);
-
-        if (c_info && c_info->mode != XCB_NONE && c_info->width > 0) {
-            monitors[count].x = c_info->x;
-            monitors[count].y = c_info->y;
-            monitors[count].width = c_info->width;
-            monitors[count].height = c_info->height;
-            monitors[count].is_primary = false;
-
-            // 检查这个 CRTC 是否绑定了 Primary Output
-            xcb_randr_output_t *outputs = xcb_randr_get_crtc_info_outputs(c_info);
-            int noutput = xcb_randr_get_crtc_info_outputs_length(c_info);
-            for (int j = 0; j < noutput; j++) {
-                if (outputs[j] == primary_output) {
-                    monitors[count].is_primary = true;
-                    primary_idx = count;
-                }
-            }
-            count++;
-        }
-        free(c_info);
-    }
-    free(res_reply);
-
-    // 与 get_monitor_info 保持一致的排序：按 x 坐标从左到右排列，使返回的
-    // 索引空间与 get_monitor_info 内部排序后的索引对齐，外部屏才能正确取到
-    // “另一个” monitor（而不是写死 index 1 取到主屏）。
-    for (int i = 0; i < count - 1; i++) {
-        for (int j = i + 1; j < count; j++) {
-            if (monitors[j].x < monitors[i].x) {
-                auto tmp = monitors[i];
-                monitors[i] = monitors[j];
-                monitors[j] = tmp;
-            }
-        }
-    }
-    primary_idx = 0;
-    for (int i = 0; i < count; i++) {
-        if (monitors[i].is_primary) {
-            primary_idx = i;
-            break;
-        }
-    }
-
-    ALOGI("Primary monitor index = %d (total %d monitors)", primary_idx, count);
-    return primary_idx;
-}
-
-
 // Physical (mode) size of a CRTC. The CRTC itself reports the logical size,
 // which differs from the mode under X11 fractional scaling.
 static bool crtc_mode_size(xcb_randr_get_screen_resources_current_reply_t *res,
@@ -2382,75 +2557,65 @@ static bool crtc_mode_size(xcb_randr_get_screen_resources_current_reply_t *res,
     return false;
 }
 
-// 根据 monitor_index 获取对应 Output 的几何信息
-// monitor_index: 0 = 第一个 Monitor，1 = 第二个...
-static bool get_monitor_info(struct display *display, int monitor_index)
+// Freshly resolve the X11 primary output and return its x-sorted CRTC index.
+// This restores the old tested behavior: set_fullscreen_on_monitor() reads the
+// primary at hint time instead of trusting a snapshot taken earlier.
+static int get_primary_monitor_index(struct display *display)
 {
     xcb_connection_t *conn = display->xcbconnection;
     xcb_window_t root = display->xcbscreen->root;
 
-    // 不预设回退值：查询成功时才写回 display->，查询失败时保持调用前的
-    // 几何不变，避免被整个 X 屏幕（多屏合并虚拟桌面）尺寸污染，否则会
-    // 表现为应用列表图标被拉伸放大（把两屏总分辨率当成一屏）。
-
-    const xcb_query_extension_reply_t *randr_ext =
-        xcb_get_extension_data(conn, &xcb_randr_id);
-    if (!randr_ext || !randr_ext->present) {
-        ALOGE("RandR extension not available");
-        return false;
+    xcb_randr_get_output_primary_cookie_t primary_cookie =
+        xcb_randr_get_output_primary(conn, root);
+    xcb_randr_get_output_primary_reply_t *primary_reply =
+        xcb_randr_get_output_primary_reply(conn, primary_cookie, NULL);
+    if (!primary_reply || primary_reply->output == XCB_NONE) {
+        free(primary_reply);
+        ALOGW("No primary output, fallback to monitor 0");
+        return 0;
     }
+    const xcb_randr_output_t primary_output = primary_reply->output;
+    free(primary_reply);
 
-    xcb_randr_get_screen_resources_current_cookie_t res_cookie =
-        xcb_randr_get_screen_resources_current(conn, root);
     xcb_randr_get_screen_resources_current_reply_t *res_reply =
-        xcb_randr_get_screen_resources_current_reply(conn, res_cookie, NULL);
-    if (!res_reply) {
-        ALOGE("Failed to get screen resources");
-        return false;
-    }
+        xcb_randr_get_screen_resources_current_reply(conn,
+            xcb_randr_get_screen_resources_current(conn, root), NULL);
+    if (!res_reply) return 0;
 
     xcb_randr_crtc_t *crtcs = xcb_randr_get_screen_resources_current_crtcs(res_reply);
-    int ncrtc = xcb_randr_get_screen_resources_current_crtcs_length(res_reply);
-
-    // 收集所有有效的 CRTC（有 mode 的）
-    struct {
+    const int ncrtc = xcb_randr_get_screen_resources_current_crtcs_length(res_reply);
+    struct MonitorInfo {
         int x, y, width, height;
-        int phys_width, phys_height;
+        bool is_primary;
     } monitors[16];
-    int monitor_count = 0;
-
-    for (int i = 0; i < ncrtc && monitor_count < 16; i++) {
-        xcb_randr_get_crtc_info_cookie_t c_cookie =
-            xcb_randr_get_crtc_info(conn, crtcs[i], XCB_CURRENT_TIME);
-        xcb_randr_get_crtc_info_reply_t *c_info =
-            xcb_randr_get_crtc_info_reply(conn, c_cookie, NULL);
-
-        if (c_info && c_info->mode != XCB_NONE &&
-            c_info->width > 0 && c_info->height > 0) {
-            monitors[monitor_count].x = c_info->x;
-            monitors[monitor_count].y = c_info->y;
-            monitors[monitor_count].width = c_info->width;
-            monitors[monitor_count].height = c_info->height;
-            if (!crtc_mode_size(res_reply, c_info,
-                                &monitors[monitor_count].phys_width,
-                                &monitors[monitor_count].phys_height)) {
-                monitors[monitor_count].phys_width = c_info->width;
-                monitors[monitor_count].phys_height = c_info->height;
+    int count = 0;
+    int primary_idx = 0;
+    for (int i = 0; i < ncrtc && count < 16; i++) {
+        xcb_randr_get_crtc_info_reply_t *ci = xcb_randr_get_crtc_info_reply(conn,
+            xcb_randr_get_crtc_info(conn, crtcs[i], XCB_CURRENT_TIME), NULL);
+        if (ci && ci->mode != XCB_NONE && ci->width > 0 && ci->height > 0) {
+            monitors[count].x = ci->x;
+            monitors[count].y = ci->y;
+            monitors[count].width = ci->width;
+            monitors[count].height = ci->height;
+            monitors[count].is_primary = false;
+            xcb_randr_output_t *outputs = xcb_randr_get_crtc_info_outputs(ci);
+            const int nout = xcb_randr_get_crtc_info_outputs_length(ci);
+            for (int j = 0; j < nout; j++) {
+                if (outputs[j] == primary_output) {
+                    monitors[count].is_primary = true;
+                    primary_idx = count;
+                }
             }
-            monitor_count++;
+            count++;
         }
-        free(c_info);
+        free(ci);
     }
     free(res_reply);
 
-    if (monitor_count == 0) {
-        ALOGE("No active CRTCs found");
-        return false;
-    }
-
-    // 按 x 坐标排序，保证 index 0 是最左边的
-    for (int i = 0; i < monitor_count - 1; i++) {
-        for (int j = i + 1; j < monitor_count; j++) {
+    // Same x-sort as get_monitor_info so callers share one index space.
+    for (int i = 0; i < count - 1; i++) {
+        for (int j = i + 1; j < count; j++) {
             if (monitors[j].x < monitors[i].x) {
                 auto tmp = monitors[i];
                 monitors[i] = monitors[j];
@@ -2458,29 +2623,156 @@ static bool get_monitor_info(struct display *display, int monitor_index)
             }
         }
     }
+    primary_idx = 0;
+    for (int i = 0; i < count; i++) {
+        if (monitors[i].is_primary) { primary_idx = i; break; }
+    }
+    ALOGI("Primary monitor index = %d (total %d monitors)", primary_idx, count);
+    return primary_idx;
+}
 
-    if (monitor_index < 0 || monitor_index >= monitor_count) {
-        // 请求的显示器索引超范围（例如只有 1 块屏时副屏仍按 index 1 取值），
-        // 这里安全回退到 0，不会导致崩溃，降级为 warning。
-        ALOGW("monitor_index %d out of range (total %d), fallback to 0",
-              monitor_index, monitor_count);
-        monitor_index = 0;
+// EWMH _NET_WM_FULLSCREEN_MONITORS uses Xinerama screen numbers, where screen 0
+// is the primary output. Keep the old primary-first conversion for diagnostic
+// logging only; the authoritative hint is recomputed in
+// set_fullscreen_on_monitor() at delivery time.
+static int ewmh_index_for_xsorted(int monitor_index, int primary_index)
+{
+    return (monitor_index == primary_index)
+            ? 0
+            : (monitor_index < primary_index ? monitor_index + 1 : monitor_index);
+}
+
+// One atomic read: all active monitors (logical + physical geometry) and which
+// one is the primary output, sorted by x. Used for guard, decision-level target
+// selection and direction publishing; NOT for final window geometry/hint.
+static bool collect_topology_snapshot(struct display *display, TopologySnapshot *out) {
+    if (!out) {
+        return false;
+    }
+    xcb_connection_t *conn = display->xcbconnection;
+    xcb_window_t root = display->xcbscreen->root;
+
+    xcb_randr_get_output_primary_reply_t *primary_reply =
+        xcb_randr_get_output_primary_reply(conn,
+            xcb_randr_get_output_primary(conn, root), NULL);
+    if (!primary_reply || primary_reply->output == XCB_NONE) {
+        free(primary_reply);
+        return false;
+    }
+    const xcb_randr_output_t primary_output = primary_reply->output;
+    free(primary_reply);
+
+    xcb_randr_get_screen_resources_current_reply_t *res_reply =
+        xcb_randr_get_screen_resources_current_reply(conn,
+            xcb_randr_get_screen_resources_current(conn, root), NULL);
+    if (!res_reply) {
+        return false;
     }
 
-    // 查询成功，才把真实显示器几何写回 display->
-    display->primary_x   = monitors[monitor_index].x;
-    display->primary_y   = monitors[monitor_index].y;
-    display->full_width  = monitors[monitor_index].phys_width;
-    display->full_height = monitors[monitor_index].phys_height;
-    display->virtual_width  = monitors[monitor_index].width;
-    display->virtual_height = monitors[monitor_index].height;
+    xcb_randr_crtc_t *crtcs = xcb_randr_get_screen_resources_current_crtcs(res_reply);
+    const int ncrtc = xcb_randr_get_screen_resources_current_crtcs_length(res_reply);
+    for (int i = 0; i < ncrtc && out->count < 16; i++) {
+        xcb_randr_get_crtc_info_reply_t *ci = xcb_randr_get_crtc_info_reply(conn,
+            xcb_randr_get_crtc_info(conn, crtcs[i], XCB_CURRENT_TIME), NULL);
+        if (ci && ci->mode != XCB_NONE && ci->width > 0 && ci->height > 0) {
+            TopologySnapshot::Monitor &m = out->monitors[out->count];
+            m.x = ci->x; m.y = ci->y;
+            m.width = ci->width; m.height = ci->height;
+            m.is_primary = false;
+            xcb_randr_output_t *outputs = xcb_randr_get_crtc_info_outputs(ci);
+            const int nout = xcb_randr_get_crtc_info_outputs_length(ci);
+            for (int j = 0; j < nout; j++) {
+                if (outputs[j] == primary_output) { m.is_primary = true; break; }
+            }
+            // Raw CRTC geometry; x-sort and diagnostic EWMH log happen below.
+            ALOGI("collect topology: crtc#%d out0=0x%x nout=%d geo=(%d,%d %dx%d) primary=%d",
+                  i, nout > 0 ? (unsigned)outputs[0] : 0, nout,
+                  m.x, m.y, m.width, m.height, m.is_primary);
+            if (!crtc_mode_size(res_reply, ci, &m.phys_width, &m.phys_height)) {
+                m.phys_width = ci->width; m.phys_height = ci->height;
+            }
+            out->count++;
+        }
+        free(ci);
+    }
+    free(res_reply);
+
+    if (out->count == 0) {
+        return false;
+    }
+    // x-sort, so index space matches get_monitor_info / set_fullscreen_on_monitor.
+    for (int i = 0; i < out->count - 1; i++) {
+        for (int j = i + 1; j < out->count; j++) {
+            if (out->monitors[j].x < out->monitors[i].x) {
+                auto tmp = out->monitors[i];
+                out->monitors[i] = out->monitors[j];
+                out->monitors[j] = tmp;
+            }
+        }
+    }
+    for (int i = 0; i < out->count; i++) {
+        if (out->monitors[i].is_primary) { out->primary_index = i; break; }
+    }
+    // Diagnostic-only EWMH mapping after x-sort. The actual fullscreen hint is
+    // recomputed in set_fullscreen_on_monitor() at delivery time.
+    for (int i = 0; i < out->count; i++) {
+        const int ewmh = ewmh_index_for_xsorted(i, out->primary_index);
+        ALOGI("collect topology: crtc#%d geo=(%d,%d %dx%d) primary=%d -> ewmh_monitor=%d (log)",
+              i, out->monitors[i].x, out->monitors[i].y,
+              out->monitors[i].width, out->monitors[i].height,
+              out->monitors[i].is_primary, ewmh);
+    }
+    return true;
+}
+
+static int monitor_index_for(const TopologySnapshot *snap, int display_type)
+{
+    if (display_type == HWC_DISPLAY_PRIMARY)
+        return snap->primary_index;
+    // EXTERNAL: first non-primary monitor. Works for 2+ monitors and, unlike
+    // the old (primary == 0) ? 1 : 0, does not run out of range in single-monitor
+    // setups (falls back to primary instead).
+    for (int i = 0; i < snap->count; i++) {
+        if (i != snap->primary_index) return i;
+    }
+    return snap->primary_index;
+}
+
+// 根据 monitor_index 获取对应 Output 的几何信息
+// monitor_index: 0 = 第一个 Monitor，1 = 第二个...
+static bool get_monitor_info(struct display *display, int monitor_index)
+{
+    // Restore the old semantics: read RandR here instead of reusing a snapshot
+    // captured elsewhere. Query failures leave display-> geometry unchanged
+    // (never fall back to the merged virtual desktop size, which used to
+    // inflate app icons).
+    TopologySnapshot local;
+    if (!collect_topology_snapshot(display, &local)) {
+        ALOGE("No active CRTCs / primary output found");
+        return false;
+    }
+    const TopologySnapshot *snap = &local;
+
+    if (monitor_index < 0 || monitor_index >= snap->count) {
+        ALOGW("monitor_index %d out of range (total %d), fallback to primary %d",
+              monitor_index, snap->count, snap->primary_index);
+        monitor_index = snap->primary_index;
+    }
+
+    const TopologySnapshot::Monitor &m = snap->monitors[monitor_index];
+    display->primary_x   = m.x;
+    display->primary_y   = m.y;
+    display->full_width  = m.phys_width;
+    display->full_height = m.phys_height;
+    display->virtual_width  = m.width;
+    display->virtual_height = m.height;
 
     ALOGI("Selected monitor %d: physical %dx%d virtual %dx%d @ (%d,%d)  (total monitors: %d)",
           monitor_index,
           display->full_width, display->full_height,
           display->virtual_width, display->virtual_height,
           display->primary_x, display->primary_y,
-          monitor_count);
+          snap->count);
 
     return true;
 }
@@ -2711,76 +3003,81 @@ cleanup:
 // 给 framework。framework 据此重排 Android DisplayTopology,让 Android 逻辑
 // 左右与 x11 物理左右一致;输入强推的方向也读同一个 property。
 // HAL 接口没有"外部屏位置"参数,用 system property 是最省事且跨进程可靠的通道。
-static void publish_external_display_position(struct display *display)
+static void publish_external_display_position(struct display *display,
+                                              const TopologySnapshot *provided)
 {
-    xcb_connection_t *conn = display->xcbconnection;
-    xcb_window_t root = display->xcbscreen->root;
-
-    xcb_randr_get_output_primary_reply_t *primary_reply =
-        xcb_randr_get_output_primary_reply(conn,
-            xcb_randr_get_output_primary(conn, root), NULL);
-    if (!primary_reply || primary_reply->output == XCB_NONE) {
-        free(primary_reply);
-        property_set("openfde.external_position", "right");
-        ALOGW("publish_external_position: no primary output, default right");
-        return;
+    TopologySnapshot local;
+    const TopologySnapshot *snap = provided;
+    if (!snap) {
+        if (!collect_topology_snapshot(display, &local)) {
+            ALOGW("publish_external_position: no snapshot, keep last value");
+            return;
+        }
+        snap = &local;
     }
-    const xcb_randr_output_t primary_output = primary_reply->output;
-    free(primary_reply);
 
-    xcb_randr_get_screen_resources_current_reply_t *res_reply =
-        xcb_randr_get_screen_resources_current_reply(conn,
-            xcb_randr_get_screen_resources_current(conn, root), NULL);
-    if (!res_reply) {
-        property_set("openfde.external_position", "right");
-        ALOGW("publish_external_position: no screen resources, default right");
+    // Android started with only one X11 screen: there is no "external relative
+    // to primary" direction yet. Never fall back to the legacy default "right",
+    // which would pin Android to a wrong topology before the 2nd monitor exists.
+    if (snap->count < 2) {
+        ALOGI("publish_external_position: single monitor (%d), skip", snap->count);
         return;
     }
 
-    xcb_randr_crtc_t *crtcs = xcb_randr_get_screen_resources_current_crtcs(res_reply);
-    int ncrtc = xcb_randr_get_screen_resources_current_crtcs_length(res_reply);
-
-    int primary_x = 0, other_x = 0;
-    bool have_primary = false, have_other = false;
-    for (int i = 0; i < ncrtc; i++) {
-        xcb_randr_get_crtc_info_reply_t *ci = xcb_randr_get_crtc_info_reply(conn,
-            xcb_randr_get_crtc_info(conn, crtcs[i], XCB_CURRENT_TIME), NULL);
-        if (!ci || ci->mode == XCB_NONE || ci->width == 0) {
-            free(ci);
-            continue;
-        }
-        bool is_primary = false;
-        xcb_randr_output_t *outputs = xcb_randr_get_crtc_info_outputs(ci);
-        int noutput = xcb_randr_get_crtc_info_outputs_length(ci);
-        for (int j = 0; j < noutput; j++) {
-            if (outputs[j] == primary_output) {
-                is_primary = true;
-                break;
-            }
-        }
-        if (is_primary) {
-            primary_x = ci->x;
-            have_primary = true;
-        } else if (!have_other) {
-            other_x = ci->x;
-            have_other = true;
-        }
-        free(ci);
+    const TopologySnapshot::Monitor &primary = snap->monitors[snap->primary_index];
+    int other_index = -1;
+    for (int i = 0; i < snap->count; i++) {
+        if (i != snap->primary_index) { other_index = i; break; }
     }
-    free(res_reply);
-
-    const char *pos = (have_primary && have_other && other_x < primary_x) ? "left" : "right";
-    // RandR 事件在拖动屏幕过程中连续触发;只在左右真的翻转时才写 property,
-    // 避免反复触发 framework 的 property change callback 与拓扑重排。
-    char old_pos[PROPERTY_VALUE_MAX] = {0};
-    property_get("openfde.external_position", old_pos, "");
-    if (strcmp(old_pos, pos) == 0) {
-        ALOGD("publish_external_position: unchanged (%s), skip", pos);
+    if (other_index < 0) {
+        ALOGW("publish_external_position: no external monitor, skip");
         return;
     }
-    property_set("openfde.external_position", pos);
-    ALOGI("publish_external_position: primary_x=%d other_x=%d -> %s",
-          primary_x, other_x, pos);
+    const TopologySnapshot::Monitor &other = snap->monitors[other_index];
+
+    // Same overlap comparison as Android DisplayTopology.rearrange(): a larger
+    // x-overlap means stacked vertically (TOP/BOTTOM), otherwise side by side.
+    const int xOverlap = std::min(primary.x + primary.width, other.x + other.width)
+                       - std::max(primary.x, other.x);
+    const int yOverlap = std::min(primary.y + primary.height, other.y + other.height)
+                       - std::max(primary.y, other.y);
+    int32_t position;
+    if (xOverlap > yOverlap) {
+        position = (other.y < primary.y) ? 3 /* top */ : 4 /* bottom */;
+    } else {
+        position = (other.x < primary.x) ? 1 /* left */ : 2 /* right */;
+    }
+
+    ALOGI("publish_external_position: primary[%d](%d,%d %dx%d) other[%d](%d,%d %dx%d) -> %d",
+          snap->primary_index, primary.x, primary.y, primary.width, primary.height,
+          other_index, other.x, other.y, other.width, other.height, position);
+
+    // Debounce: bump generation on every recompute. Only the task whose
+    // generation survives TOPOLOGY_DEBOUNCE_MS publishes, so a drag that
+    // temporarily passes through other directions still yields one callback.
+    const int generation = ++g_topology_generation;
+    void (*hook)(int32_t, void*) = display->on_display_topology;
+    void *userdata = display->display_topology_userdata;
+    std::thread([generation, position, hook, userdata]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(TOPOLOGY_DEBOUNCE_MS));
+        if (generation != g_topology_generation.load()) {
+            return; // superseded by a newer RandR event
+        }
+        // Always deliver the hook, even when the value is unchanged. create_display()
+        // also publishes from the EXTERNAL display, which carries no hook; if we
+        // deduplicated here the later PRIMARY publish would be suppressed and the
+        // framework (which no longer polls the property) would never be notified.
+        const bool changed = (position != g_published_topology_position.load());
+        g_published_topology_position = position;
+        const char *value = position == 1 ? "left" : position == 2 ? "right"
+                          : position == 3 ? "top" : "bottom";
+        property_set("openfde.external_position", value);
+        ALOGI("publish_external_position: settled position=%d (%s), changed=%d, notifying framework",
+              position, value, changed);
+        if (hook) {
+            hook(position, userdata);
+        }
+    }).detach();
 }
 
 struct display *
@@ -2824,8 +3121,13 @@ create_display(const char *gralloc, int target, bool is_nvidia)
     display->screen_default_nbr = XDefaultScreen(display->x11display);
     ALOGD("XDefaultScreen display->screen_default_nbr: %d", display->screen_default_nbr);
 
-    if (target == HWC_DISPLAY_EXTERNAL) {
-        publish_external_display_position(display);
+    // One snapshot for both the topology publish and the geometry selection
+    // below. Reading RandR twice during a transition could publish a direction
+    // derived from a different state than the monitor used for sizing.
+    TopologySnapshot snap;
+    const bool have_snap = collect_topology_snapshot(display, &snap);
+    if (target == HWC_DISPLAY_EXTERNAL && have_snap) {
+        publish_external_display_position(display, &snap);
     }
 
     display->multi_windows = property_get_bool("persist.openfde.multi_windows", false);
@@ -2859,11 +3161,12 @@ create_display(const char *gralloc, int target, bool is_nvidia)
     // Get screen resolution and scale
     display->scale = 1;
 
+    // Restore the old tested selection: PRIMARY follows the X11 primary output,
+    // EXTERNAL takes the other monitor. Both get_primary_monitor_index() and
+    // get_monitor_info() read RandR here as they did in HEAD.
     int monitor_index;
     if (target == HWC_DISPLAY_EXTERNAL) {
-        // 外部屏取“非主屏”的 monitor。主屏位置不固定（可能排在 index 1），
-        // 写死 1 会取到主屏分辨率，导致外部屏尺寸与主屏一致。
-        int primary = get_primary_monitor_index(display);
+        const int primary = get_primary_monitor_index(display);
         monitor_index = (primary == 0) ? 1 : 0;
     } else {
         monitor_index = get_primary_monitor_index(display);
@@ -2951,12 +3254,18 @@ create_display(const char *gralloc, int target, bool is_nvidia)
     if (is_nvidia)
         (void)x11_hybris_get_ready(display);
 
-    // 选择 RandR 事件
-    xcb_randr_select_input(display->xcbconnection,
-                           display->xcbscreen->root,
-                           XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE |
-                           XCB_RANDR_NOTIFY_MASK_CRTC_CHANGE |
-                           XCB_RANDR_NOTIFY_MASK_OUTPUT_CHANGE);
+    // Only the PRIMARY connection subscribes to RandR. It is the single source
+    // of topology decisions: one snapshot produces both displays' placement,
+    // and the EXTERNAL thread receives its task through the self-pipe. If both
+    // connections subscribed, each thread could act on a different mid-transition
+    // state and put the two windows on the same monitor (the residual overlap).
+    if (target == HWC_DISPLAY_PRIMARY) {
+        xcb_randr_select_input(display->xcbconnection,
+                               display->xcbscreen->root,
+                               XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE |
+                               XCB_RANDR_NOTIFY_MASK_CRTC_CHANGE |
+                               XCB_RANDR_NOTIFY_MASK_OUTPUT_CHANGE);
+    }
     xcb_flush(display->xcbconnection);
 
     // Hwc 1.4: initialize batching/touch state
@@ -3002,6 +3311,8 @@ create_display(const char *gralloc, int target, bool is_nvidia)
     // 导致 Android 单屏仍走双屏强推逻辑。
     if (target == HWC_DISPLAY_EXTERNAL) {
         g_android_external_display_open.store(true);
+        // PRIMARY thread needs this to deliver shared placement tasks via pipe.
+        g_external_display.store(display);
         ALOGI("create_display: Android external display opened (cross guard ON)");
     }
 
@@ -3011,6 +3322,13 @@ create_display(const char *gralloc, int target, bool is_nvidia)
 void
 destroy_display(struct display *display, bool is_nvidia)
 {
+    // Stop new placement tasks from being queued for a display being torn down.
+    // The self-pipe itself stays open until the event thread is joined, so a
+    // racing write from PRIMARY remains harmless.
+    if (display->display_type == HWC_DISPLAY_EXTERNAL) {
+        g_external_display.store(nullptr);
+    }
+
     // 1. Stop the EGL worker thread. It owns the offscreen GL context bound to
     //    this display and loops on egl_go until egl_exit is set. Join before
     //    freeing anything it touches.
@@ -3030,7 +3348,7 @@ destroy_display(struct display *display, bool is_nvidia)
     display->event_exit = true;
 
     if (display->event_wakeup_fds[1] >= 0) {
-        char dummy = 1;
+        const char dummy = 'E';
         if (write(display->event_wakeup_fds[1], &dummy, 1) < 0) {
             // Non-fatal: the thread also re-checks event_exit on its poll timeout.
         }

@@ -7,7 +7,7 @@
 #include <mutex>
 #include <vector>
 
-#include <vendor/openfde/display/1.4/IOpenfdeDisplayCallback.h>
+#include <vendor/openfde/display/1.5/IOpenfdeDisplayCallback.h>
 
 // Error 类型来自 composer 2.1
 using ::android::hardware::graphics::composer::V2_1::Error;
@@ -23,7 +23,7 @@ namespace {
 // AIDL 回调（SystemUI、system_server 等，跨进程 oneway，不会阻塞）。
 // hwcomposer 只保留一个 HIDL 回调，所以这里只向它注册一次。
 class HidlFanoutCallback
-    : public ::vendor::openfde::display::V1_4::IOpenfdeDisplayCallback {
+    : public ::vendor::openfde::display::V1_5::IOpenfdeDisplayCallback {
 public:
     using AidlCb = std::shared_ptr<::aidl::vendor::openfde::display::IOpenfdeDisplayCallback>;
 
@@ -42,6 +42,11 @@ public:
         forEach([&](const AidlCb& cb) {
             return cb->onDisplayModeRequest(width, height, refreshRate);
         });
+        return ::android::hardware::Void();
+    }
+
+    ::android::hardware::Return<void> onDisplayTopologyChanged(int32_t position) override {
+        forEach([&](const AidlCb& cb) { return cb->onDisplayTopologyChanged(position); });
         return ::android::hardware::Void();
     }
 
@@ -83,6 +88,10 @@ OpenfdeDisplayAidl::OpenfdeDisplayAidl() {
     mHidlDisplayV4 = ::vendor::openfde::display::V1_4::IOpenfdeDisplay::getService();
     if (mHidlDisplayV4 == nullptr) {
         ALOGE("Failed to get HIDL IOpenfdeDisplay@1.4 service");
+    }
+    mHidlDisplayV5 = ::vendor::openfde::display::V1_5::IOpenfdeDisplay::getService();
+    if (mHidlDisplayV5 == nullptr) {
+        ALOGE("Failed to get HIDL IOpenfdeDisplay@1.5 service");
     }
 }
 
@@ -194,18 +203,31 @@ ndk::ScopedAStatus OpenfdeDisplayAidl::isExternalDisplaySupported(bool* _aidl_re
 ndk::ScopedAStatus OpenfdeDisplayAidl::registerCallback(
         const std::shared_ptr<IOpenfdeDisplayCallback>& cb) {
     ALOGI("OpenfdeDisplayAidl::registerCallback called");
-    if (mHidlDisplayV4 == nullptr) {
-        ALOGE("HIDL IOpenfdeDisplay@1.4 is null, cannot register event callback");
+    if (mHidlDisplayV5 == nullptr && mHidlDisplayV4 == nullptr) {
+        ALOGE("HIDL IOpenfdeDisplay@1.5 and @1.4 are null, cannot register event callback");
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
 
     std::lock_guard<std::mutex> l(mCallbackMutex);
     if (mFanout == nullptr) {
         ::android::sp<HidlFanoutCallback> hidlCb = new HidlFanoutCallback();
-        auto ret = mHidlDisplayV4->registerCallback_1_4(hidlCb);
-        if (!ret.isOk()) {
-            ALOGE("HIDL registerCallback_1_4 transaction failed");
-            return ndk::ScopedAStatus::fromExceptionCode(EX_TRANSACTION_FAILED);
+        if (mHidlDisplayV5 != nullptr) {
+            auto ret = mHidlDisplayV5->registerCallback_1_5(hidlCb);
+            if (!ret.isOk()) {
+                ALOGE("HIDL registerCallback_1_5 transaction failed");
+                return ndk::ScopedAStatus::fromExceptionCode(EX_TRANSACTION_FAILED);
+            }
+            ALOGI("registered HIDL callback via @1.5 (topology events enabled)");
+        } else {
+            // Fallback for an older vendor that only registers @1.4. HidlFanoutCallback
+            // derives from V1_5::IOpenfdeDisplayCallback which extends V1_4, so the
+            // same object works here; topology events simply won't be delivered.
+            auto ret = mHidlDisplayV4->registerCallback_1_4(hidlCb);
+            if (!ret.isOk()) {
+                ALOGE("HIDL registerCallback_1_4 transaction failed");
+                return ndk::ScopedAStatus::fromExceptionCode(EX_TRANSACTION_FAILED);
+            }
+            ALOGW("registered HIDL callback via @1.4 fallback (no topology events)");
         }
         mFanout = hidlCb;
     }

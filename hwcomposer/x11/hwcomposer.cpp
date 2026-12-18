@@ -162,6 +162,11 @@ class X11Backend : public Hwc2Backend {
     static void onExternalUnsupported(void* userdata);
     void closeExternalIfUnsupported();
 
+    // Called from the primary display's event thread after the X11 display
+    // topology is debounced and settled. Bridges to Hwc2Device's topology
+    // listener, which fan-outs to IOpenfdeDisplayCallback@1.4 subscribers.
+    static void onDisplayTopology(int32_t position, void* userdata);
+
     // Creates the initial "Openfde" window matching the desktop file, for
     // the primary display and for the external one when present
     void createInitialWindows();
@@ -2138,6 +2143,11 @@ void X11Backend::initExternalSupport(Hwc2Device& device) {
     mDisplay->on_external_unsupported = &X11Backend::onExternalUnsupported;
     mDisplay->external_unsupported_userdata = this;
 
+    // Register the settled-topology hook so framework can re-arrange the
+    // Android DisplayTopology for both horizontal and vertical layouts.
+    mDisplay->on_display_topology = &X11Backend::onDisplayTopology;
+    mDisplay->display_topology_userdata = this;
+
     // Push the initial support state to the framework right away so the UI knows
     // whether opening is currently possible (later topology changes also deliver
     // a transition event).
@@ -2150,6 +2160,13 @@ void X11Backend::initExternalSupport(Hwc2Device& device) {
 
 void X11Backend::onExternalUnsupported(void* userdata) {
     static_cast<X11Backend*>(userdata)->closeExternalIfUnsupported();
+}
+
+void X11Backend::onDisplayTopology(int32_t position, void* userdata) {
+    X11Backend* self = static_cast<X11Backend*>(userdata);
+    if (self && self->mDevice) {
+        self->mDevice->notifyDisplayTopologyChanged(position);
+    }
 }
 
 void* X11Backend::windowServiceThreadEntry(void* data) {

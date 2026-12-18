@@ -231,6 +231,12 @@ struct display {
     // Monotonic ms of the last RandR change (0 = none pending). present()
     // publishes the target AOSP resolution once it stays quiet for a while.
     std::atomic<int64_t> target_request_ms{0};
+    // Boot-time topology settle: X11 may finish arranging the dual-monitor
+    // layout before hwcomposer starts, so no RandR event is delivered and the
+    // external-position property can stay unset/stale. The primary event thread
+    // runs one deferred topology publish shortly after startup (no window move).
+    bool boot_topology_check_done = false;
+    int64_t boot_topology_check_at_ms = 0;
     std::map<buffer_handle_t, struct buffer *> buffer_map;
     std::array<uint8_t, 239> keysDown;
 
@@ -286,6 +292,12 @@ struct display {
     // would self-join in destroy_display()).
     void (*on_external_unsupported)(void* userdata) = nullptr;
     void* external_unsupported_userdata = nullptr;
+
+    // Backend hook: invoked (from publish_external_display_position, on the
+    // primary event thread) after the external display's relative topology is
+    // debounced and settled. position: 1=left, 2=right, 3=top, 4=bottom.
+    void (*on_display_topology)(int32_t position, void* userdata) = nullptr;
+    void* display_topology_userdata = nullptr;
 };
 
 struct buffer {
