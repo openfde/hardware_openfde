@@ -21,4 +21,5 @@ package vendor.openfde.display;
 interface IOpenfdeDisplayCallback {
   oneway void onExternalDisplayEvent(int event);
   oneway void onDisplayModeRequest(int width, int height, float refreshRate);
+  oneway void onDisplayTopologyChanged(int position);
 }

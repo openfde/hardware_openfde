@@ -1,0 +1,10 @@
+package vendor.openfde.display@1.5;
+
+import vendor.openfde.display@1.4;
+import vendor.openfde.display@1.5::IOpenfdeDisplayCallback;
+
+interface IOpenfdeDisplay extends @1.4::IOpenfdeDisplay {
+    // Superset of registerCallback_1_4(): the callback additionally receives
+    // display topology changes (onDisplayTopologyChanged).
+    oneway registerCallback_1_5(IOpenfdeDisplayCallback cb);
+};

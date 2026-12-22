@@ -102,6 +102,11 @@ class X11Backend : public Hwc2Backend {
     }
 
     ~X11Backend() override {
+        // Stop and join the topology debounce thread FIRST. It calls the HWC
+        // hook (this backend); letting it run while the displays are destroyed
+        // below would be a use-after-free. shutdown clears alive under the
+        // hook mutex, so no call is in flight when we return.
+        shutdown_topology_publish_thread();
         for (auto* disp : {mDisplay, mSecondaryDisplay}) {
             if (!disp) {
                 continue;
@@ -161,6 +166,11 @@ class X11Backend : public Hwc2Backend {
     // display's event thread through the on_external_unsupported hook.
     static void onExternalUnsupported(void* userdata);
     void closeExternalIfUnsupported();
+
+    // Called from the primary display's event thread after the X11 display
+    // topology is debounced and settled. Bridges to Hwc2Device's topology
+    // listener, which fan-outs to IOpenfdeDisplayCallback@1.4 subscribers.
+    static void onDisplayTopology(int32_t position, void* userdata);
 
     // Creates the initial "Openfde" window matching the desktop file, for
     // the primary display and for the external one when present
@@ -2138,6 +2148,11 @@ void X11Backend::initExternalSupport(Hwc2Device& device) {
     mDisplay->on_external_unsupported = &X11Backend::onExternalUnsupported;
     mDisplay->external_unsupported_userdata = this;
 
+    // Register the settled-topology hook so framework can re-arrange the
+    // Android DisplayTopology for both horizontal and vertical layouts.
+    mDisplay->on_display_topology = &X11Backend::onDisplayTopology;
+    mDisplay->display_topology_userdata = this;
+
     // Push the initial support state to the framework right away so the UI knows
     // whether opening is currently possible (later topology changes also deliver
     // a transition event).
@@ -2150,6 +2165,13 @@ void X11Backend::initExternalSupport(Hwc2Device& device) {
 
 void X11Backend::onExternalUnsupported(void* userdata) {
     static_cast<X11Backend*>(userdata)->closeExternalIfUnsupported();
+}
+
+void X11Backend::onDisplayTopology(int32_t position, void* userdata) {
+    X11Backend* self = static_cast<X11Backend*>(userdata);
+    if (self && self->mDevice) {
+        self->mDevice->notifyDisplayTopologyChanged(position);
+    }
 }
 
 void* X11Backend::windowServiceThreadEntry(void* data) {
@@ -2196,6 +2218,11 @@ int X11Backend::startThreads() {
         ALOGE("Failed to create primary event_loop_thread");
     }
     mDisplay->event_thread = mEventThreadPrimary;
+
+    // One resident debounce thread for topology publish. It must start after
+    // the displays and the topology hook are ready, and is joined in ~X11Backend
+    // before the displays are destroyed (no detached-thread UAF).
+    start_topology_publish_thread();
 
     return ret;
 }

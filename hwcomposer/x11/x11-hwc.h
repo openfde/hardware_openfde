@@ -202,6 +202,16 @@ struct display {
     // fds[1]=write; both -1 when uninitialized.
     int event_wakeup_fds[2] = {-1, -1};
 
+    // Topology diagnostics (read/write only on the owning event thread unless
+    // noted). Filled by event_loop_thread / apply_placement_locked and used by
+    // the runtime invariants + [TOPO#N] log probes; no functional effect.
+    int event_thread_tid = 0;              // gettid() of this display's event loop
+    int last_apply_decision = 0;           // decision id of the last apply
+    int last_apply_monitor = -1;           // x-sorted monitor the window was moved to
+    int last_apply_primary = -1;           // primary observed at that apply
+    int last_apply_x = 0, last_apply_y = 0;   // geometry the window was configured to
+    int last_apply_w = 0, last_apply_h = 0;
+
     int width;
     int height;
     // full_*: real physical resolution of the monitor (RandR output mode).
@@ -231,6 +241,12 @@ struct display {
     // Monotonic ms of the last RandR change (0 = none pending). present()
     // publishes the target AOSP resolution once it stays quiet for a while.
     std::atomic<int64_t> target_request_ms{0};
+    // Boot-time topology settle: X11 may finish arranging the dual-monitor
+    // layout before hwcomposer starts, so no RandR event is delivered and the
+    // external-position property can stay unset/stale. The primary event thread
+    // runs one deferred topology publish shortly after startup (no window move).
+    bool boot_topology_check_done = false;
+    int64_t boot_topology_check_at_ms = 0;
     std::map<buffer_handle_t, struct buffer *> buffer_map;
     std::array<uint8_t, 239> keysDown;
 
@@ -286,6 +302,12 @@ struct display {
     // would self-join in destroy_display()).
     void (*on_external_unsupported)(void* userdata) = nullptr;
     void* external_unsupported_userdata = nullptr;
+
+    // Backend hook: invoked (from publish_external_display_position, on the
+    // primary event thread) after the external display's relative topology is
+    // debounced and settled. position: 1=left, 2=right, 3=top, 4=bottom.
+    void (*on_display_topology)(int32_t position, void* userdata) = nullptr;
+    void* display_topology_userdata = nullptr;
 };
 
 struct buffer {
@@ -372,6 +394,12 @@ struct display *
 create_display(const char* gralloc, int target, bool is_nvidia);
 bool is_external_display_supported(struct display* display);
 void *event_loop_thread(void *arg);
+
+// Single resident topology debounce thread. Start once after the displays are
+// created; shutdown MUST be called before X11Backend releases the displays or
+// the device, otherwise the thread can call a freed hook/userdata.
+void start_topology_publish_thread();
+void shutdown_topology_publish_thread();
 
 void
 destroy_display(struct display *display, bool is_nvidia);
