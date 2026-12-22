@@ -102,6 +102,11 @@ class X11Backend : public Hwc2Backend {
     }
 
     ~X11Backend() override {
+        // Stop and join the topology debounce thread FIRST. It calls the HWC
+        // hook (this backend); letting it run while the displays are destroyed
+        // below would be a use-after-free. shutdown clears alive under the
+        // hook mutex, so no call is in flight when we return.
+        shutdown_topology_publish_thread();
         for (auto* disp : {mDisplay, mSecondaryDisplay}) {
             if (!disp) {
                 continue;
@@ -2213,6 +2218,11 @@ int X11Backend::startThreads() {
         ALOGE("Failed to create primary event_loop_thread");
     }
     mDisplay->event_thread = mEventThreadPrimary;
+
+    // One resident debounce thread for topology publish. It must start after
+    // the displays and the topology hook are ready, and is joined in ~X11Backend
+    // before the displays are destroyed (no detached-thread UAF).
+    start_topology_publish_thread();
 
     return ret;
 }

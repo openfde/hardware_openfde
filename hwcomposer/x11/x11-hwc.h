@@ -202,6 +202,16 @@ struct display {
     // fds[1]=write; both -1 when uninitialized.
     int event_wakeup_fds[2] = {-1, -1};
 
+    // Topology diagnostics (read/write only on the owning event thread unless
+    // noted). Filled by event_loop_thread / apply_placement_locked and used by
+    // the runtime invariants + [TOPO#N] log probes; no functional effect.
+    int event_thread_tid = 0;              // gettid() of this display's event loop
+    int last_apply_decision = 0;           // decision id of the last apply
+    int last_apply_monitor = -1;           // x-sorted monitor the window was moved to
+    int last_apply_primary = -1;           // primary observed at that apply
+    int last_apply_x = 0, last_apply_y = 0;   // geometry the window was configured to
+    int last_apply_w = 0, last_apply_h = 0;
+
     int width;
     int height;
     // full_*: real physical resolution of the monitor (RandR output mode).
@@ -384,6 +394,12 @@ struct display *
 create_display(const char* gralloc, int target, bool is_nvidia);
 bool is_external_display_supported(struct display* display);
 void *event_loop_thread(void *arg);
+
+// Single resident topology debounce thread. Start once after the displays are
+// created; shutdown MUST be called before X11Backend releases the displays or
+// the device, otherwise the thread can call a freed hook/userdata.
+void start_topology_publish_thread();
+void shutdown_topology_publish_thread();
 
 void
 destroy_display(struct display *display, bool is_nvidia);

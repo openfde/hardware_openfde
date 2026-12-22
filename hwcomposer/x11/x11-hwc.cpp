@@ -42,6 +42,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/syscall.h>
 #include <signal.h>
 #include <time.h>
 #include <fcntl.h>
@@ -63,6 +64,8 @@
 #include <log/log.h>
 #include <thread>
 #include <chrono>
+#include <mutex>
+#include <condition_variable>
 
 #define ATRACE_TAG ATRACE_TAG_GRAPHICS
 #include <cutils/trace.h>
@@ -121,16 +124,47 @@ static std::atomic<bool> g_android_external_display_open{false};
 // 事件线程上,per-display 的 mouse_left_btn_pressed 无法可靠描述一次拖动。
 static std::atomic<bool> g_left_button_dragging{false};
 
-// Topology debounce: RandR emits a burst of events while the user drags a
-// monitor. Each recompute bumps a generation counter and schedules a delayed
-// publish; only the last scheduled task (stable after TOPOLOGY_DEBOUNCE_MS)
-// actually publishes. A drag crossing both x and y boundaries thus results in
-// exactly one callback.
-static std::atomic<int> g_topology_generation{0};
-// Written from the debounce threads (which outlive the RandR callback), so the
-// "last published" value must be atomic too.
-static std::atomic<int32_t> g_published_topology_position{0};
+// Topology debounce: ONE resident thread (not a thread per RandR event) waits
+// on a condition variable until the layout has been stable for
+// TOPOLOGY_DEBOUNCE_MS, then delivers the hook. schedule_topology_publish()
+// only updates the pending state and wakes the thread; it never captures a
+// display/hook/userdata pointer, so there is no detached-thread UAF and no
+// thread storm during a drag.
 static const int TOPOLOGY_DEBOUNCE_MS = 180;
+static std::mutex g_publish_mutex;
+static std::condition_variable g_publish_cv;
+static bool g_publish_pending = false;
+static int32_t g_publish_position = 0;
+static int g_publish_decision = 0;
+static int64_t g_publish_due_ms = 0;                  // monotonic ms deadline
+static std::atomic<int32_t> g_published_topology_position{0};
+
+// Lifetime guard: the hook runs under g_hook_mutex while g_hook_alive is true.
+// shutdown_topology_publish_thread() takes the same mutex to clear the flag
+// before joining, so a destructor can never race a hook call on freed backend
+// state. hook/userdata are read from the LIVE primary display at fire time.
+static std::mutex g_hook_mutex;
+static bool g_hook_alive = false;
+static void (*g_hook_fn)(int32_t, void*) = nullptr;
+static void *g_hook_userdata = nullptr;
+static pthread_t g_publish_thread = 0;
+static std::atomic<bool> g_publish_thread_exit{false};
+
+// Topology diagnostics: one id ties every log of a single decision together
+// (decide / apply / hint / publish / hook), so a regression can be bisected by
+// id instead of by timestamp. No functional effect on placement or publish.
+static std::atomic<int> g_topology_decision_id{0};
+static inline int current_tid() { return (int)syscall(SYS_gettid); }
+#define TOPO_FMT "[TOPO#%d] "
+// TIDs of the two X event threads. The topology hook must NOT run on either:
+// it synchronously re-enters HWC framework state and would block placement.
+static std::atomic<int> g_primary_event_tid{0};
+static std::atomic<int> g_external_event_tid{0};
+// Last-applied (decision, monitor) per display slot, guarded by
+// g_topology_recalc_mutex. Used only to detect two windows landing on the same
+// monitor for one decision (the "重叠" symptom).
+struct ApplySlot { int decision = 0; int monitor = -1; };
+static ApplySlot g_apply_slot[2];
 
 static double relx = 0;
 static double rely = 0;
@@ -1344,6 +1378,7 @@ static std::mutex g_topology_recalc_mutex;
 // fullscreen hint are resolved at apply time with a fresh RandR read.
 struct PlacementTask {
     int version = 0;
+    int decision = 0;   // topology decision id, for [TOPO#N] diagnostics only
 };
 // slot 0 = PRIMARY, slot 1 = EXTERNAL (explicit helper, no enum-value assumption).
 static PlacementTask g_placement_task[2];
@@ -1467,8 +1502,10 @@ static void handle_screen_change(struct display *display)
 
     const int primary = snap.primary_index;
     const int version = ++g_placement_version;
+    const int decision = ++g_topology_decision_id;
     auto fill_task = [&](int slot) {
         g_placement_task[slot].version = version;
+        g_placement_task[slot].decision = decision;
     };
 
     int primary_mon = monitor_index_for(&snap, HWC_DISPLAY_PRIMARY);
@@ -1478,9 +1515,9 @@ static void handle_screen_change(struct display *display)
     fill_task(0);
     fill_task(1);
 
-    ALOGI("topology decision v=%d: primary->monitor %d, external->monitor %d "
-          "(primary=%d, count=%d)",
-          version, primary_mon, external_mon, primary, snap.count);
+    ALOGI(TOPO_FMT "decide: v=%d primary=%d count=%d "
+          "primary->monitor %d, external->monitor %d, tid=%d",
+          decision, version, primary, snap.count, primary_mon, external_mon, current_tid());
 
     // PRIMARY executes on this thread: its XCB connection is thread-affine.
     apply_placement_locked(display, &g_placement_task[0]);
@@ -1522,10 +1559,32 @@ static void apply_placement_locked(struct display *display, const PlacementTask 
         return;
     }
 
-    ALOGI("apply placement: type=%d v=%d -> monitor %d, primary=%d, pos=(%d,%d), size=%dx%d",
-          display->display_type, task->version, monitor_index, primary,
+    const int decision = task->decision;
+    display->last_apply_decision = decision;
+    display->last_apply_monitor = monitor_index;
+    display->last_apply_primary = primary;
+    display->last_apply_x = display->primary_x;
+    display->last_apply_y = display->primary_y;
+    display->last_apply_w = display->virtual_width;
+    display->last_apply_h = display->virtual_height;
+
+    // Invariant: for one decision the two displays must land on DIFFERENT
+    // monitors. Same monitor == the "重叠" symptom. Check when both slots have
+    // reported for this decision (caller holds g_topology_recalc_mutex).
+    const int slot = (display->display_type == HWC_DISPLAY_PRIMARY) ? 0 : 1;
+    g_apply_slot[slot] = {decision, monitor_index};
+    const int other_slot = 1 - slot;
+    if (g_apply_slot[other_slot].decision == decision &&
+        g_apply_slot[other_slot].monitor == monitor_index) {
+        ALOGE(TOPO_FMT "INVARIANT overlap: both displays applied to "
+              "monitor %d (type=%d)", decision, monitor_index, display->display_type);
+    }
+
+    ALOGI(TOPO_FMT "apply: type=%d v=%d -> monitor %d, primary=%d, "
+          "pos=(%d,%d), size=%dx%d, tid=%d",
+          decision, display->display_type, task->version, monitor_index, primary,
           display->primary_x, display->primary_y,
-          display->virtual_width, display->virtual_height);
+          display->virtual_width, display->virtual_height, current_tid());
     x11_update_scale(display, display->width, display->height);
 
     // 2. 遍历属于这个 display 的所有窗口，重新定位 + 重新全屏
@@ -1580,6 +1639,14 @@ void *event_loop_thread(void *arg) {
     ALOGI("input_loop_event start");
     struct display* display = (struct display*)arg;
     xcb_connection_t *connection = display->xcbconnection;
+
+    display->event_thread_tid = current_tid();
+    if (display->display_type == HWC_DISPLAY_PRIMARY) {
+        g_primary_event_tid.store(display->event_thread_tid);
+    } else {
+        g_external_event_tid.store(display->event_thread_tid);
+    }
+    ALOGI("event_loop tid=%d type=%d", display->event_thread_tid, display->display_type);
 
     xcb_generic_event_t *event;
     while (!display->event_exit) {
@@ -2162,8 +2229,22 @@ static void set_fullscreen_on_monitor(struct display *display, xcb_window_t win,
     const int xinerama_index = (monitor_index == primary)
             ? 0
             : (monitor_index < primary ? monitor_index + 1 : monitor_index);
-    ALOGI("set_fullscreen_on_monitor: x-sorted=%d primary=%d -> Xinerama=%d",
-          monitor_index, primary, xinerama_index);
+    ALOGI(TOPO_FMT
+          "hint: type=%d x-sorted=%d primary=%d -> Xinerama=%d, tid=%d",
+          display->last_apply_decision, display->display_type,
+          monitor_index, primary, xinerama_index, current_tid());
+
+    // Invariant: hint and window geometry must come from the SAME RandR
+    // observation. apply_placement_locked re-reads primary then immediately
+    // calls this; if a second read here disagrees, the WM will move the window
+    // to the opposite monitor (the "放反" symptom).
+    if (primary != display->last_apply_primary && display->last_apply_primary >= 0) {
+        ALOGE(TOPO_FMT
+              "INVARIANT hint/apply primary mismatch: apply=%d hint=%d "
+              "(type=%d, monitor=%d)",
+              display->last_apply_decision, display->last_apply_primary, primary,
+              display->display_type, monitor_index);
+    }
 
     xcb_intern_atom_cookie_t c1 = xcb_intern_atom(conn, 0, strlen("_NET_WM_STATE"), "_NET_WM_STATE");
     xcb_intern_atom_cookie_t c2 = xcb_intern_atom(conn, 0, strlen("_NET_WM_STATE_FULLSCREEN"), "_NET_WM_STATE_FULLSCREEN");
@@ -3048,36 +3129,148 @@ static void publish_external_display_position(struct display *display,
         position = (other.x < primary.x) ? 1 /* left */ : 2 /* right */;
     }
 
-    ALOGI("publish_external_position: primary[%d](%d,%d %dx%d) other[%d](%d,%d %dx%d) -> %d",
-          snap->primary_index, primary.x, primary.y, primary.width, primary.height,
-          other_index, other.x, other.y, other.width, other.height, position);
+    const int decision = g_topology_decision_id.load();
+    ALOGI(TOPO_FMT
+          "pub-sched: primary[%d](%d,%d %dx%d) other[%d](%d,%d %dx%d) -> pos=%d, tid=%d",
+          decision, snap->primary_index, primary.x, primary.y, primary.width, primary.height,
+          other_index, other.x, other.y, other.width, other.height, position, current_tid());
 
-    // Debounce: bump generation on every recompute. Only the task whose
-    // generation survives TOPOLOGY_DEBOUNCE_MS publishes, so a drag that
-    // temporarily passes through other directions still yields one callback.
-    const int generation = ++g_topology_generation;
-    void (*hook)(int32_t, void*) = display->on_display_topology;
-    void *userdata = display->display_topology_userdata;
-    std::thread([generation, position, hook, userdata]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(TOPOLOGY_DEBOUNCE_MS));
-        if (generation != g_topology_generation.load()) {
-            return; // superseded by a newer RandR event
+    // Refresh the hook from the LIVE primary display. EXTERNAL create_display()
+    // also publishes but carries no hook; only a PRIMARY publish may replace the
+    // hook, otherwise an EXTERNAL publish could make framework miss the callback.
+    // Done under g_hook_mutex (separate from g_publish_mutex: no lock nesting).
+    if (display->display_type == HWC_DISPLAY_PRIMARY && display->on_display_topology) {
+        std::lock_guard<std::mutex> lock(g_hook_mutex);
+        if (g_hook_alive) {
+            g_hook_fn = display->on_display_topology;
+            g_hook_userdata = display->display_topology_userdata;
         }
-        // Always deliver the hook, even when the value is unchanged. create_display()
-        // also publishes from the EXTERNAL display, which carries no hook; if we
-        // deduplicated here the later PRIMARY publish would be suppressed and the
-        // framework (which no longer polls the property) would never be notified.
+    }
+
+    // Schedule only: update the pending state under the mutex and wake the one
+    // resident debounce thread. No thread is created here and no display/hook
+    // pointer is captured by the thread, so a drag can generate any number of
+    // events without a thread storm and without a detached-thread UAF.
+    {
+        std::lock_guard<std::mutex> lock(g_publish_mutex);
+        g_publish_pending = true;
+        g_publish_position = position;
+        g_publish_decision = decision;
+        g_publish_due_ms = monotonic_ms_now() + TOPOLOGY_DEBOUNCE_MS;
+    }
+    g_publish_cv.notify_one();
+}
+
+// The single resident debounce thread. Waits until the pending layout has been
+// stable for TOPOLOGY_DEBOUNCE_MS, then delivers the hook from the LIVE primary
+// display under g_hook_mutex. Runs on a private thread, never on an X event
+// thread (a2e4fe1's mistake that blocked placement -> overlap / reversed window).
+static void *topology_publish_thread(void *)
+{
+    ALOGI("topology publish thread start tid=%d", current_tid());
+    for (;;) {
+        int32_t position = 0;
+        int decision = 0;
+        {
+            std::unique_lock<std::mutex> lock(g_publish_mutex);
+
+            // Two-phase wait. First wait for a schedule; then wait for its
+            // debounce deadline with a TIMED wait. The timed wait is essential:
+            // after the last RandR event of a burst no further notify_one()
+            // arrives, so an untimed cv.wait() would sleep forever and the final
+            // topology (property + hook) would never be published. That left
+            // Android's display topology stale after a screen crossing and the
+            // pointer controller was torn down -> cursor disappeared.
+            while (!g_publish_thread_exit.load()) {
+                if (!g_publish_pending) {
+                    g_publish_cv.wait(lock, [] {
+                        return g_publish_pending || g_publish_thread_exit.load();
+                    });
+                    continue;
+                }
+                const int64_t now_ms = monotonic_ms_now();
+                if (now_ms >= g_publish_due_ms) {
+                    position = g_publish_position;
+                    decision = g_publish_decision;
+                    g_publish_pending = false;
+                    break;
+                }
+                // A reschedule notifies us early; the loop then re-reads the
+                // pushed-back deadline. With no further notify this still wakes
+                // exactly at the deadline and delivers the settled layout.
+                g_publish_cv.wait_for(
+                    lock,
+                    std::chrono::milliseconds(g_publish_due_ms - now_ms),
+                    [] { return g_publish_thread_exit.load(); });
+            }
+            if (g_publish_thread_exit.load()) break;
+        }
+
+        // Always deliver the hook even when the value is unchanged. EXTERNAL
+        // create_display() also publishes but carries no hook; deduplicating
+        // here would suppress the later PRIMARY publish and framework would
+        // never be notified (it no longer polls the property).
         const bool changed = (position != g_published_topology_position.load());
-        g_published_topology_position = position;
+        g_published_topology_position.store(position);
         const char *value = position == 1 ? "left" : position == 2 ? "right"
                           : position == 3 ? "top" : "bottom";
         property_set("openfde.external_position", value);
-        ALOGI("publish_external_position: settled position=%d (%s), changed=%d, notifying framework",
-              position, value, changed);
-        if (hook) {
-            hook(position, userdata);
+        const int tid = current_tid();
+        ALOGI(TOPO_FMT "pub-fire: pos=%d (%s) changed=%d tid=%d",
+              decision, position, value, changed, tid);
+
+        if (tid == g_primary_event_tid.load() || tid == g_external_event_tid.load()) {
+            ALOGE(TOPO_FMT "INVARIANT hook on X event thread: tid=%d "
+                  "(primary=%d external=%d)",
+                  decision, tid, g_primary_event_tid.load(), g_external_event_tid.load());
         }
-    }).detach();
+
+        // Lifetime guard: read hook/userdata from the live PRIMARY display, then
+        // call under g_hook_mutex while alive. shutdown() takes the same mutex
+        // to clear alive before join, so no call can touch a freed backend.
+        std::lock_guard<std::mutex> hook_lock(g_hook_mutex);
+        if (!g_hook_alive) continue;
+        if (g_hook_fn) {
+            ALOGI(TOPO_FMT "hook: pos=%d tid=%d", decision, position, tid);
+            g_hook_fn(position, g_hook_userdata);
+        }
+    }
+    ALOGI("topology publish thread exit tid=%d", current_tid());
+    return nullptr;
+}
+
+void start_topology_publish_thread()
+{
+    if (g_publish_thread) return;
+    {
+        std::lock_guard<std::mutex> lock(g_hook_mutex);
+        g_hook_alive = true;
+    }
+    g_publish_thread_exit.store(false);
+    if (pthread_create(&g_publish_thread, nullptr, topology_publish_thread, nullptr) != 0) {
+        ALOGE("failed to start topology publish thread");
+        g_publish_thread = 0;
+        std::lock_guard<std::mutex> lock(g_hook_mutex);
+        g_hook_alive = false;
+    }
+}
+
+void shutdown_topology_publish_thread()
+{
+    // Clear alive under the same mutex the thread holds while calling the hook:
+    // once we acquire it, no hook call is in flight and none can start.
+    {
+        std::lock_guard<std::mutex> lock(g_hook_mutex);
+        g_hook_alive = false;
+        g_hook_fn = nullptr;
+        g_hook_userdata = nullptr;
+    }
+    g_publish_thread_exit.store(true);
+    g_publish_cv.notify_all();
+    if (g_publish_thread) {
+        pthread_join(g_publish_thread, nullptr);
+        g_publish_thread = 0;
+    }
 }
 
 struct display *
