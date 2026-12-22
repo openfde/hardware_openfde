@@ -351,6 +351,15 @@ class Hwc2Device : public hwc2_device_t {
     void setDisplayModeRequestListener(DisplayModeRequestListener listener);
     void notifyDisplayModeRequest(int32_t width, int32_t height, float refreshRate);
 
+    // Reports the settled X11 display topology to framework via IOpenfdeDisplayCallback@1.4.
+    // position: 1=left, 2=right, 3=top, 4=bottom (same as AIDL contract).
+    using DisplayTopologyListener = std::function<void(int32_t position)>;
+    void setDisplayTopologyListener(DisplayTopologyListener listener);
+    void notifyDisplayTopologyChanged(int32_t position);
+    // Last topology position reported by the backend (0 = none yet). Used to
+    // replay the settled value when a client registers its callback late.
+    int32_t getLastTopologyPosition();
+
     // Recursion is required since present()/validate() call back into the
     // backend, which may query display state that takes the same lock.
     std::recursive_mutex& stateMutex() { return mStateMutex; }
@@ -453,6 +462,8 @@ class Hwc2Device : public hwc2_device_t {
     // External display event listener (set by the HIDL extension service).
     ExternalDisplayEventListener mExternalDisplayEventListener;
     DisplayModeRequestListener mDisplayModeRequestListener;
+    DisplayTopologyListener mDisplayTopologyListener;
+    int32_t mLastTopologyPosition = 0;
 };
 
 }  // namespace openfde
