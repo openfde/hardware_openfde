@@ -179,10 +179,11 @@ static int find_argb_visual(struct display *display) ;
 
 // One atomic read of active monitor geometry + primary index, sorted by x.
 // Used for the stability guard, decision-level PRIMARY/EXTERNAL target
-// selection, direction publishing and retry bookkeeping. It is NOT the source
-// of final window geometry or fullscreen hint: apply_placement_locked() re-reads
-// RandR on the owning display thread and set_fullscreen_on_monitor() re-reads
-// primary at hint time (HEAD semantics).
+// selection, direction publishing and retry bookkeeping. apply_placement_locked
+// takes ONE fresh snapshot on the owning display thread for geometry; the
+// fullscreen hint re-reads primary at delivery time and checks it against the
+// apply snapshot (see set_fullscreen_on_monitor). All of this runs only after
+// the RandR layout has been quiet for TOPOLOGY_SETTLE_MS.
 struct TopologySnapshot {
     struct Monitor {
         int x = 0, y = 0;
@@ -195,15 +196,15 @@ struct TopologySnapshot {
     int primary_index = 0;   // index into monitors[] after x-sort; 0 if none found
 };
 
-static int get_primary_monitor_index(struct display *display);
 static bool collect_topology_snapshot(struct display *display, TopologySnapshot *out);
 // Decision-level target selection from ONE snapshot: PRIMARY takes the real
-// primary, EXTERNAL takes the first non-primary. Final geometry and fullscreen
-// hint are re-read in apply_placement_locked() on each display's own thread.
+// primary, EXTERNAL takes the first non-primary. The resolved targets are stored
+// in g_placement_decision and consumed verbatim by apply_placement_locked().
 static int monitor_index_for(const TopologySnapshot *snap, int display_type);
 static void set_fullscreen_on_monitor(struct display *display, xcb_window_t win,
                                       int monitor_index);
-static bool get_monitor_info(struct display *display, int monitor_index);
+static bool get_monitor_info(struct display *display, int monitor_index,
+                             const TopologySnapshot *provided = nullptr);
 static void publish_external_display_position(struct display *display,
                                               const TopologySnapshot *provided = nullptr);
 
@@ -1374,14 +1375,17 @@ static void x11_apply_size_hints(struct display *display, struct window *window)
 // XCB calls stay on each display's owning thread (thread-affine).
 static std::mutex g_topology_recalc_mutex;
 
-// A placement task is only a version marker now. Final monitor, geometry and
-// fullscreen hint are resolved at apply time with a fresh RandR read.
-struct PlacementTask {
+// ONE placement decision for BOTH displays, guarded by g_topology_recalc_mutex.
+// Monitor targets are resolved once from a single snapshot in handle_screen_change
+// and stored here, so decision and execution cannot diverge. Geometry/fullscreen
+// hint still use ONE fresh RandR observation on each owning display thread (XCB
+// calls are thread-affine).
+struct PlacementDecision {
     int version = 0;
-    int decision = 0;   // topology decision id, for [TOPO#N] diagnostics only
+    int decision = 0;        // [TOPO#N] diagnostics id
+    int target[2] = {0, 0};  // slot 0 = PRIMARY, slot 1 = EXTERNAL
 };
-// slot 0 = PRIMARY, slot 1 = EXTERNAL (explicit helper, no enum-value assumption).
-static PlacementTask g_placement_task[2];
+static PlacementDecision g_placement_decision;
 static int g_placement_version = 0;
 
 // A deferred topology decision must never silently disappear: X11 can emit a
@@ -1390,6 +1394,9 @@ static int g_placement_version = 0;
 // event thread owns the backoff; other threads only raise the request flag.
 static std::atomic<bool> g_topology_recheck_requested{false};
 static std::atomic<int64_t> g_topology_recheck_after_ms{0};
+// Delay used for the latest request, so the settled gate can log the true quiet
+// duration even when the request came from a transient-state retry backoff.
+static std::atomic<int> g_topology_recheck_delay_ms{0};
 // A request raised while a decision is running must survive that decision:
 // e.g. a newly created external display may raise it after the snapshot was
 // taken, so the decision that just finished must not clear the new request.
@@ -1397,6 +1404,16 @@ static std::atomic<uint32_t> g_topology_recheck_seq{0};
 static int g_topology_recheck_backoff = 0;
 static const int TOPOLOGY_RECHECK_BASE_MS = 250;
 static const int TOPOLOGY_RECHECK_MAX_BACKOFF = 3;
+
+// RandR emits bursts while dragging a monitor or switching the primary output.
+// Do NOT decide or move windows on the first event of a burst: the X server may
+// still be re-ordering its Xinerama screens, so an EWMH fullscreen hint sent at
+// that point is interpreted against the old ordering and both windows end up on
+// the opposite monitors (the "放反" symptom). RandR events now only mark the
+// topology dirty; the PRIMARY event thread takes ONE snapshot and applies once
+// after the layout has been quiet for this long. Larger than the 180ms publish
+// debounce so RandR primary, Xinerama ordering and the WM have all settled.
+static const int TOPOLOGY_SETTLE_MS = 800;
 
 static int64_t monotonic_ms_now()
 {
@@ -1408,6 +1425,7 @@ static int64_t monotonic_ms_now()
 static void request_topology_recheck(int delay_ms)
 {
     g_topology_recheck_seq.fetch_add(1);
+    g_topology_recheck_delay_ms.store(delay_ms);
     g_topology_recheck_after_ms.store(monotonic_ms_now() + delay_ms);
     g_topology_recheck_requested.store(true);
     ALOGI("topology re-check requested (delay=%dms)", delay_ms);
@@ -1417,19 +1435,20 @@ static void clear_topology_recheck()
 {
     g_topology_recheck_requested.store(false);
     g_topology_recheck_after_ms.store(0);
+    g_topology_recheck_delay_ms.store(0);
     g_topology_recheck_backoff = 0;
 }
 
 void x11_request_topology_recheck()
 {
-    request_topology_recheck(0);
+    request_topology_recheck(TOPOLOGY_SETTLE_MS);
 }
 
 // Set once the external display is fully created, cleared before it is torn
 // down; lets the PRIMARY thread deliver placement tasks through the self-pipe.
 static std::atomic<struct display *> g_external_display{nullptr};
 
-static void apply_placement_locked(struct display *display, const PlacementTask *task);
+static void apply_placement_locked(struct display *display, const PlacementDecision *decision);
 
 static void handle_screen_change(struct display *display)
 {
@@ -1503,24 +1522,26 @@ static void handle_screen_change(struct display *display)
     const int primary = snap.primary_index;
     const int version = ++g_placement_version;
     const int decision = ++g_topology_decision_id;
-    auto fill_task = [&](int slot) {
-        g_placement_task[slot].version = version;
-        g_placement_task[slot].decision = decision;
-    };
 
     int primary_mon = monitor_index_for(&snap, HWC_DISPLAY_PRIMARY);
     int external_mon = monitor_index_for(&snap, HWC_DISPLAY_EXTERNAL);
     if (primary_mon < 0 || primary_mon >= snap.count) primary_mon = primary;
     if (external_mon < 0 || external_mon >= snap.count) external_mon = primary;
-    fill_task(0);
-    fill_task(1);
+
+    // Resolve BOTH targets once from this snapshot. Execution consumes these
+    // exact indices; it no longer derives its own target from a second read.
+    g_placement_decision.version = version;
+    g_placement_decision.decision = decision;
+    g_placement_decision.target[0] = primary_mon;
+    g_placement_decision.target[1] = external_mon;
 
     ALOGI(TOPO_FMT "decide: v=%d primary=%d count=%d "
           "primary->monitor %d, external->monitor %d, tid=%d",
-          decision, version, primary, snap.count, primary_mon, external_mon, current_tid());
+          decision, version, primary, snap.count,
+          g_placement_decision.target[0], g_placement_decision.target[1], current_tid());
 
     // PRIMARY executes on this thread: its XCB connection is thread-affine.
-    apply_placement_locked(display, &g_placement_task[0]);
+    apply_placement_locked(display, &g_placement_decision);
 
     // Hand EXTERNAL its half of the SAME decision. 'T' = placement task,
     // 'E' = exit (see destroy_display); both are drained in event_loop_thread.
@@ -1539,27 +1560,40 @@ static void handle_screen_change(struct display *display)
 
 // Called under g_topology_recalc_mutex. Applies one display's half of the shared
 // placement decision. XCB calls stay on the calling (owner) event thread.
-static void apply_placement_locked(struct display *display, const PlacementTask *task)
+static void apply_placement_locked(struct display *display, const PlacementDecision *decision_data)
 {
-    // Restore HEAD behavior at apply time: resolve both the target monitor and
-    // its geometry from a fresh RandR read, then send the fullscreen hint using
-    // the same observation. Mixing a snapshot geometry with a freshly re-read
-    // primary can make the WM move the window to the opposite monitor.
-    int monitor_index;
-    int primary;
-    if (display->display_type == HWC_DISPLAY_PRIMARY) {
-        monitor_index = get_primary_monitor_index(display);
-        primary = monitor_index;
-    } else {
-        primary = get_primary_monitor_index(display);
-        monitor_index = (primary == 0) ? 1 : 0;
+    // ONE fresh RandR observation on this (owning) thread for geometry, taken
+    // after the settled gate so the WM cannot see a mid-transition layout. The
+    // TARGET monitor comes from the decision made in handle_screen_change --
+    // no second "which monitor?" derivation here (that was the
+    // decision/execution drift).
+    TopologySnapshot snap;
+    if (!collect_topology_snapshot(display, &snap)) {
+        ALOGE("apply placement: fresh RandR read failed, skip moving windows");
+        return;
     }
-    if (!get_monitor_info(display, monitor_index)) {
+    const int primary = snap.primary_index;
+    const int slot = (display->display_type == HWC_DISPLAY_PRIMARY) ? 0 : 1;
+    int monitor_index = decision_data->target[slot];
+
+    // The topology may have changed between decision (PRIMARY thread) and
+    // delivery (EXTERNAL thread via self-pipe). Never apply a stale/out-of-range
+    // target: log the invariant, fall back to the fresh observation, and force
+    // a re-check so the next decision converges.
+    if (monitor_index < 0 || monitor_index >= snap.count) {
+        ALOGE(TOPO_FMT "INVARIANT decision/apply target out of range: "
+              "decided=%d count=%d type=%d, fallback to fresh selection",
+              decision_data->decision, monitor_index, snap.count, display->display_type);
+        monitor_index = monitor_index_for(&snap, display->display_type);
+        request_topology_recheck(TOPOLOGY_RECHECK_BASE_MS);
+    }
+
+    if (!get_monitor_info(display, monitor_index, &snap)) {
         ALOGE("apply placement: failed to refresh monitor info, skip moving windows");
         return;
     }
 
-    const int decision = task->decision;
+    const int decision = decision_data->decision;
     display->last_apply_decision = decision;
     display->last_apply_monitor = monitor_index;
     display->last_apply_primary = primary;
@@ -1571,7 +1605,6 @@ static void apply_placement_locked(struct display *display, const PlacementTask 
     // Invariant: for one decision the two displays must land on DIFFERENT
     // monitors. Same monitor == the "重叠" symptom. Check when both slots have
     // reported for this decision (caller holds g_topology_recalc_mutex).
-    const int slot = (display->display_type == HWC_DISPLAY_PRIMARY) ? 0 : 1;
     g_apply_slot[slot] = {decision, monitor_index};
     const int other_slot = 1 - slot;
     if (g_apply_slot[other_slot].decision == decision &&
@@ -1582,7 +1615,7 @@ static void apply_placement_locked(struct display *display, const PlacementTask 
 
     ALOGI(TOPO_FMT "apply: type=%d v=%d -> monitor %d, primary=%d, "
           "pos=(%d,%d), size=%dx%d, tid=%d",
-          decision, display->display_type, task->version, monitor_index, primary,
+          decision, display->display_type, decision_data->version, monitor_index, primary,
           display->primary_x, display->primary_y,
           display->virtual_width, display->virtual_height, current_tid());
     x11_update_scale(display, display->width, display->height);
@@ -1611,7 +1644,8 @@ static void apply_placement_locked(struct display *display, const PlacementTask 
                                  XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT,
                                  values);
 
-            // 重新请求全屏到正确的 Monitor
+            // 重新请求全屏到正确的 Monitor. The hint re-reads primary at
+            // delivery time (the known-good behavior) so it matches WM state.
             set_fullscreen_on_monitor(display, win->xcbwindow, monitor_index);
         }
     }
@@ -1627,11 +1661,11 @@ static void apply_placement_locked(struct display *display, const PlacementTask 
 static void apply_pending_placement(struct display *display)
 {
     std::lock_guard<std::mutex> lock(g_topology_recalc_mutex);
-    const int slot = (display->display_type == HWC_DISPLAY_PRIMARY) ? 0 : 1;
-    const PlacementTask &task = g_placement_task[slot];
-    if (task.version <= 0)
+    // Both displays consume the SAME decision. No per-slot task and no version
+    // check here: a coalesced 'T' simply reapplies the latest single decision.
+    if (g_placement_decision.version <= 0)
         return;
-    apply_placement_locked(display, &task);
+    apply_placement_locked(display, &g_placement_decision);
 }
 
 
@@ -1688,15 +1722,29 @@ void *event_loop_thread(void *arg) {
         if (xcb_connection_has_error(connection)) break;
         event = xcb_poll_for_event(connection);
         if (!event) {
-            // A transient topology was deferred earlier, or a new external
-            // display finished initialization. Re-run the decision HERE, on the
-            // PRIMARY event thread: XCB calls are thread-affine, and no further
-            // RandR event is guaranteed after the layout settles.
+            // THE settled decision point. RandR events no longer call
+            // handle_screen_change() directly: they only set the recheck deadline
+            // (TOPOLOGY_SETTLE_MS after the last event). Once the XCB queue is
+            // drained (xcb_poll_for_event()==null) AND the layout has been quiet
+            // past that deadline, decide and apply ONCE, here on the PRIMARY
+            // event thread (XCB calls are thread-affine). This guarantees the
+            // snapshot, the window geometry and the EWMH hint all observe the
+            // same settled RandR/Xinerama state -- no hint sent against a
+            // half-switched topology.
             if (display->display_type == HWC_DISPLAY_PRIMARY
                     && g_topology_recheck_requested.load()
                     && monotonic_ms_now() >= g_topology_recheck_after_ms.load()) {
-                g_topology_recheck_requested.store(false);
-                ALOGI("running requested topology re-check (deferred backoff=%d)",
+                // Do NOT clear the request here: a RandR event arriving during
+                // handle_screen_change() must increment the seq and survive (the
+                // function's own seq-guarded clear handles the normal case).
+                // after_ms - request delay == last request time (usually the
+                // last RandR event), so the logged quiet duration proves the
+                // settle gate was actually honored.
+                const int64_t requested_ms = g_topology_recheck_after_ms.load()
+                        - g_topology_recheck_delay_ms.load();
+                const int64_t quiet_ms = monotonic_ms_now() - requested_ms;
+                ALOGI("running settled topology decision (quiet=%lldms, settle=%dms, backoff=%d)",
+                      (long long)quiet_ms, g_topology_recheck_delay_ms.load(),
                       g_topology_recheck_backoff);
                 handle_screen_change(display);
                 continue;
@@ -1707,8 +1755,8 @@ void *event_loop_thread(void *arg) {
             // cross-screen input. Run ONE deferred topology publish on the primary
             // event thread after the layout settles. This deliberately does NOT
             // move/resize any window (that caused flicker when the placement was
-            // already correct); a real RandR event still goes through
-            // handle_screen_change() and repositions as needed.
+            // already correct); a real RandR event still requests a settled
+            // handle_screen_change() and repositions if needed.
             if (display->display_type == HWC_DISPLAY_PRIMARY
                     && !display->boot_topology_check_done) {
                 struct timespec now_ts;
@@ -1740,10 +1788,14 @@ void *event_loop_thread(void *arg) {
             xcb_get_extension_data(display->xcbconnection, &xcb_randr_id);
 
         if (randr_ext && randr_ext->present) {
-            // 屏幕尺寸/布局整体变化
+            // Do NOT decide/apply here: a drag or primary
+            // switch emits a burst and the X server is still re-ordering Xinerama
+            // screens. Only mark the topology dirty; the PRIMARY event thread
+            // re-checks once the queue drains and the layout is quiet for
+            // TOPOLOGY_SETTLE_MS (see the deferred branch above).
             if (event_type == randr_ext->first_event + XCB_RANDR_SCREEN_CHANGE_NOTIFY) {
-                ALOGI("RandR ScreenChangeNotify");
-                handle_screen_change(display);
+                ALOGI("RandR ScreenChangeNotify: settle in %dms", TOPOLOGY_SETTLE_MS);
+                request_topology_recheck(TOPOLOGY_SETTLE_MS);
             }
             // CRTC 或 Output 变化
             else if (event_type == randr_ext->first_event + XCB_RANDR_NOTIFY) {
@@ -1751,8 +1803,9 @@ void *event_loop_thread(void *arg) {
 
                 if (re->subCode == XCB_RANDR_NOTIFY_CRTC_CHANGE ||
                     re->subCode == XCB_RANDR_NOTIFY_OUTPUT_CHANGE) {
-                    ALOGI("RandR Notify subCode=%d", re->subCode);
-                    handle_screen_change(display);
+                    ALOGI("RandR Notify subCode=%d: settle in %dms",
+                          re->subCode, TOPOLOGY_SETTLE_MS);
+                    request_topology_recheck(TOPOLOGY_SETTLE_MS);
                 }
             }
         }
@@ -2220,12 +2273,16 @@ static void set_fullscreen_on_monitor(struct display *display, xcb_window_t win,
     xcb_connection_t *conn = display->xcbconnection;
     xcb_window_t root = display->xcbscreen->root;
 
-    // Restore the old (tested) semantics: re-read the X11 primary here and
-    // convert the x-sorted monitor index into EWMH/Xinerama numbering with the
-    // primary-first formula. Do not trust a precomputed snapshot index here:
-    // it can disagree with the WM state at the moment the fullscreen hint is
-    // delivered, which makes the window land on the opposite monitor.
-    const int primary = get_primary_monitor_index(display);
+    // Restore the known-good (da387e6) semantics: re-read the primary HERE, at
+    // hint delivery, and convert the x-sorted target into EWMH/Xinerama numbering.
+    // The WM interprets _NET_WM_FULLSCREEN_MONITORS by its CURRENT primary; a
+    // precomputed index from an earlier snapshot can disagree with WM state and
+    // put the window on the opposite monitor (the "放反" symptom). This is a
+    // hint-time read only -- it does NOT affect which monitor the geometry was
+    // applied to (that still comes from apply_placement_locked's single snapshot).
+    TopologySnapshot hint_snap;
+    const int primary = collect_topology_snapshot(display, &hint_snap)
+            ? hint_snap.primary_index : 0;
     const int xinerama_index = (monitor_index == primary)
             ? 0
             : (monitor_index < primary ? monitor_index + 1 : monitor_index);
@@ -2234,10 +2291,10 @@ static void set_fullscreen_on_monitor(struct display *display, xcb_window_t win,
           display->last_apply_decision, display->display_type,
           monitor_index, primary, xinerama_index, current_tid());
 
-    // Invariant: hint and window geometry must come from the SAME RandR
-    // observation. apply_placement_locked re-reads primary then immediately
-    // calls this; if a second read here disagrees, the WM will move the window
-    // to the opposite monitor (the "放反" symptom).
+    // Invariant guard: two independent RandR reads (geometry at apply time,
+    // primary at hint time) must observe the same primary. A mismatch means the
+    // primary changed mid-flight -- exactly the "放反" symptom -- so make it
+    // visible in logs instead of silently placing the window on the wrong monitor.
     if (primary != display->last_apply_primary && display->last_apply_primary >= 0) {
         ALOGE(TOPO_FMT
               "INVARIANT hint/apply primary mismatch: apply=%d hint=%d "
@@ -2638,84 +2695,9 @@ static bool crtc_mode_size(xcb_randr_get_screen_resources_current_reply_t *res,
     return false;
 }
 
-// Freshly resolve the X11 primary output and return its x-sorted CRTC index.
-// This restores the old tested behavior: set_fullscreen_on_monitor() reads the
-// primary at hint time instead of trusting a snapshot taken earlier.
-static int get_primary_monitor_index(struct display *display)
-{
-    xcb_connection_t *conn = display->xcbconnection;
-    xcb_window_t root = display->xcbscreen->root;
-
-    xcb_randr_get_output_primary_cookie_t primary_cookie =
-        xcb_randr_get_output_primary(conn, root);
-    xcb_randr_get_output_primary_reply_t *primary_reply =
-        xcb_randr_get_output_primary_reply(conn, primary_cookie, NULL);
-    if (!primary_reply || primary_reply->output == XCB_NONE) {
-        free(primary_reply);
-        ALOGW("No primary output, fallback to monitor 0");
-        return 0;
-    }
-    const xcb_randr_output_t primary_output = primary_reply->output;
-    free(primary_reply);
-
-    xcb_randr_get_screen_resources_current_reply_t *res_reply =
-        xcb_randr_get_screen_resources_current_reply(conn,
-            xcb_randr_get_screen_resources_current(conn, root), NULL);
-    if (!res_reply) return 0;
-
-    xcb_randr_crtc_t *crtcs = xcb_randr_get_screen_resources_current_crtcs(res_reply);
-    const int ncrtc = xcb_randr_get_screen_resources_current_crtcs_length(res_reply);
-    struct MonitorInfo {
-        int x, y, width, height;
-        bool is_primary;
-    } monitors[16];
-    int count = 0;
-    int primary_idx = 0;
-    for (int i = 0; i < ncrtc && count < 16; i++) {
-        xcb_randr_get_crtc_info_reply_t *ci = xcb_randr_get_crtc_info_reply(conn,
-            xcb_randr_get_crtc_info(conn, crtcs[i], XCB_CURRENT_TIME), NULL);
-        if (ci && ci->mode != XCB_NONE && ci->width > 0 && ci->height > 0) {
-            monitors[count].x = ci->x;
-            monitors[count].y = ci->y;
-            monitors[count].width = ci->width;
-            monitors[count].height = ci->height;
-            monitors[count].is_primary = false;
-            xcb_randr_output_t *outputs = xcb_randr_get_crtc_info_outputs(ci);
-            const int nout = xcb_randr_get_crtc_info_outputs_length(ci);
-            for (int j = 0; j < nout; j++) {
-                if (outputs[j] == primary_output) {
-                    monitors[count].is_primary = true;
-                    primary_idx = count;
-                }
-            }
-            count++;
-        }
-        free(ci);
-    }
-    free(res_reply);
-
-    // Same x-sort as get_monitor_info so callers share one index space.
-    for (int i = 0; i < count - 1; i++) {
-        for (int j = i + 1; j < count; j++) {
-            if (monitors[j].x < monitors[i].x) {
-                auto tmp = monitors[i];
-                monitors[i] = monitors[j];
-                monitors[j] = tmp;
-            }
-        }
-    }
-    primary_idx = 0;
-    for (int i = 0; i < count; i++) {
-        if (monitors[i].is_primary) { primary_idx = i; break; }
-    }
-    ALOGI("Primary monitor index = %d (total %d monitors)", primary_idx, count);
-    return primary_idx;
-}
-
 // EWMH _NET_WM_FULLSCREEN_MONITORS uses Xinerama screen numbers, where screen 0
-// is the primary output. Keep the old primary-first conversion for diagnostic
-// logging only; the authoritative hint is recomputed in
-// set_fullscreen_on_monitor() at delivery time.
+// is the primary output. This primary-first conversion is shared by the hint
+// (set_fullscreen_on_monitor) and diagnostic logging.
 static int ewmh_index_for_xsorted(int monitor_index, int primary_index)
 {
     return (monitor_index == primary_index)
@@ -2794,8 +2776,7 @@ static bool collect_topology_snapshot(struct display *display, TopologySnapshot 
     for (int i = 0; i < out->count; i++) {
         if (out->monitors[i].is_primary) { out->primary_index = i; break; }
     }
-    // Diagnostic-only EWMH mapping after x-sort. The actual fullscreen hint is
-    // recomputed in set_fullscreen_on_monitor() at delivery time.
+    // Diagnostic EWMH mapping after x-sort (same formula the hint uses).
     for (int i = 0; i < out->count; i++) {
         const int ewmh = ewmh_index_for_xsorted(i, out->primary_index);
         ALOGI("collect topology: crtc#%d geo=(%d,%d %dx%d) primary=%d -> ewmh_monitor=%d (log)",
@@ -2821,18 +2802,22 @@ static int monitor_index_for(const TopologySnapshot *snap, int display_type)
 
 // 根据 monitor_index 获取对应 Output 的几何信息
 // monitor_index: 0 = 第一个 Monitor，1 = 第二个...
-static bool get_monitor_info(struct display *display, int monitor_index)
+static bool get_monitor_info(struct display *display, int monitor_index,
+                             const TopologySnapshot *provided)
 {
-    // Restore the old semantics: read RandR here instead of reusing a snapshot
-    // captured elsewhere. Query failures leave display-> geometry unchanged
-    // (never fall back to the merged virtual desktop size, which used to
-    // inflate app icons).
+    // Reuse the caller's snapshot when given (apply_placement_locked takes ONE
+    // fresh read for both geometry and hint). Otherwise read RandR here. Query
+    // failures leave display-> geometry unchanged -- never fall back to the
+    // merged virtual desktop size, which used to inflate app icons.
     TopologySnapshot local;
-    if (!collect_topology_snapshot(display, &local)) {
-        ALOGE("No active CRTCs / primary output found");
-        return false;
+    const TopologySnapshot *snap = provided;
+    if (!snap) {
+        if (!collect_topology_snapshot(display, &local)) {
+            ALOGE("No active CRTCs / primary output found");
+            return false;
+        }
+        snap = &local;
     }
-    const TopologySnapshot *snap = &local;
 
     if (monitor_index < 0 || monitor_index >= snap->count) {
         ALOGW("monitor_index %d out of range (total %d), fallback to primary %d",
@@ -3354,19 +3339,18 @@ create_display(const char *gralloc, int target, bool is_nvidia)
     // Get screen resolution and scale
     display->scale = 1;
 
-    // Restore the old tested selection: PRIMARY follows the X11 primary output,
-    // EXTERNAL takes the other monitor. Both get_primary_monitor_index() and
-    // get_monitor_info() read RandR here as they did in HEAD.
-    int monitor_index;
-    if (target == HWC_DISPLAY_EXTERNAL) {
-        const int primary = get_primary_monitor_index(display);
-        monitor_index = (primary == 0) ? 1 : 0;
-    } else {
-        monitor_index = get_primary_monitor_index(display);
-    }
+    // One snapshot for both target and geometry: PRIMARY follows the X11
+    // primary, EXTERNAL takes the first non-primary monitor. This avoids the
+    // old (primary == 0) ? 1 : 0 which breaks on 3+ monitors and in single-
+    // monitor mode, and avoids two RandR reads that could disagree.
+    TopologySnapshot init_snap;
+    const bool have_init_snap = collect_topology_snapshot(display, &init_snap);
+    const int monitor_index = have_init_snap
+            ? monitor_index_for(&init_snap, target)
+            : 0;
 
     // use randr to get the primary display resolution (prioritize the primary display when using multiple display device).
-    if (!get_monitor_info(display, monitor_index)) {
+    if (!get_monitor_info(display, monitor_index, have_init_snap ? &init_snap : nullptr)) {
         // fallback to root window（single display or randr not available）
         display->full_width = display->xcbscreen->width_in_pixels;
         display->full_height = display->xcbscreen->height_in_pixels;
