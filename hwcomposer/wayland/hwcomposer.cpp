@@ -258,6 +258,13 @@ class WaylandBackend : public Hwc2Backend {
     bool updateCursorSurface(Hwc2Layer& layer);
     void eraseCursorLayerBuffer(buffer_handle_t handle);
 
+    buffer_handle_t mCursorWlBufHandle = nullptr;
+    int64_t mCursorIconAddr = -2;
+    int32_t mCursorHotspotX = -1;
+    int32_t mCursorHotspotY = -1;
+    uint32_t mCursorSerialApplied = 0;
+    bool mCursorSetToPointer = false;
+
     bool ensurePrivateGpuGl();
     bool allocatePrivatePool(int w, int h, int count);
     void releasePrivatePool();
@@ -326,28 +333,38 @@ bool WaylandBackend::updateCursorSurface(Hwc2Layer& layer) {
         return false;
     }
 
-    /*
-     * To update the wayland cursor, the fde.mouse_icon_addr system property was introduced.
-     * When the internal mouse shape changes, its value will change accordingly.
-     * Its value is set by SpriteController and PointerController.
-     */
-    int64_t mouse_icon_addr = property_get_int64("fde.mouse_icon_addr", 0);
-    if (mDisplay->mouse_icon_addr != mouse_icon_addr) {
-        mDisplay->mouse_icon_addr = mouse_icon_addr;
-        mDisplay->additional_refresh_cursor_times = 0;
-        eraseCursorLayerBuffer(layer.buffer());
-    } else {
-        if (mDisplay->additional_refresh_cursor_times > 60) {
-            return true;
-        }
-        // Reuse the cached wl_buffer for this handle; destroying it every
-        // refresh churns Wayland objects while cursor_surface still holds it.
+    buffer_handle_t handle = layer.buffer();
+    if (!handle) {
+        return false;
     }
 
-    struct buffer* buf = getWlBuffer(layer.buffer(), layer.getHandleExt(),
+    const int64_t mouse_icon_addr = property_get_int64("fde.mouse_icon_addr", 0);
+    const int32_t icon_hotspot_x = property_get_int32("fde.mouse_icon_hotspot_x", 5);
+    const int32_t icon_hotspot_y = property_get_int32("fde.mouse_icon_hotspot_y", 5);
+    const uint32_t serial = mDisplay->serial;
+
+    if (mouse_icon_addr != mCursorIconAddr) {
+        mCursorIconAddr = mouse_icon_addr;
+        mDisplay->mouse_icon_addr = mouse_icon_addr;
+        mDisplay->additional_refresh_cursor_times = 0;
+    }
+
+    const bool hotspotOrSerialChanged =
+            !mCursorSetToPointer || icon_hotspot_x != mCursorHotspotX ||
+            icon_hotspot_y != mCursorHotspotY || serial != mCursorSerialApplied;
+    // Re-attach a few times right after an icon change to catch Android's
+    // async Sprite draw; pure mouse motion never touches cursor_surface.
+    const bool imageChanged = handle != mCursorWlBufHandle ||
+            mDisplay->additional_refresh_cursor_times < 4;
+
+    if (!imageChanged && !hotspotOrSerialChanged) {
+        return true;
+    }
+
+    struct buffer* buf = getWlBuffer(handle, layer.getHandleExt(),
                                      layer.displayFrame());
     if (!buf) {
-        ALOGE("Failed to get wayland buffer");
+        ALOGE("Failed to get wayland cursor buffer");
         return true;
     }
 
@@ -366,12 +383,15 @@ bool WaylandBackend::updateCursorSurface(Hwc2Layer& layer) {
     }
 
     wl_surface_commit(mDisplay->cursor_surface);
-    int32_t icon_hotspot_x = property_get_int32("fde.mouse_icon_hotspot_x", 5);
-    int32_t icon_hotspot_y = property_get_int32("fde.mouse_icon_hotspot_y", 5);
-    if (mDisplay->pointer) {
-        wl_pointer_set_cursor(mDisplay->pointer, mDisplay->serial,
-                              mDisplay->cursor_surface, icon_hotspot_x, icon_hotspot_y);
+    if (hotspotOrSerialChanged && mDisplay->pointer) {
+        wl_pointer_set_cursor(mDisplay->pointer, serial, mDisplay->cursor_surface,
+                              icon_hotspot_x, icon_hotspot_y);
     }
+    mCursorWlBufHandle = handle;
+    mCursorHotspotX = icon_hotspot_x;
+    mCursorHotspotY = icon_hotspot_y;
+    mCursorSerialApplied = serial;
+    mCursorSetToPointer = true;
     mDisplay->additional_refresh_cursor_times++;
 
     return true;
@@ -399,11 +419,14 @@ Error WaylandBackend::validate(Hwc2Display& display) {
         display.requestCompositionChange(*layer, desired);
     }
 
-    if (!foundCursorLayer && mDisplay->mouse_icon_addr != -1) {
+    if (!foundCursorLayer && (mDisplay->mouse_icon_addr != -1 || mCursorSetToPointer)) {
         if (mDisplay->pointer) {
             wl_pointer_set_cursor(mDisplay->pointer, mDisplay->serial, NULL, 0, 0);
         }
         mDisplay->mouse_icon_addr = -1;
+        mCursorSetToPointer = false;
+        mCursorWlBufHandle = nullptr;
+        mCursorIconAddr = -2;
         ALOGI("wayland cursor hidden");
     }
 
