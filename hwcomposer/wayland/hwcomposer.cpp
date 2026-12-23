@@ -749,8 +749,18 @@ static GLuint compilePrivateShader(GLenum type, const char* src) {
     return shader;
 }
 
+// Private pool (blink-fix path) runs only when ro.hardware.gpu.model=v3d.
+static bool privateGpuEnabledByProp() {
+    char val[PROPERTY_VALUE_MAX];
+    property_get("ro.hardware.gpu.model", val, "");
+    return strcmp(val, "v3d") == 0;
+}
+
 // Runs on the EGL worker thread. Only queues GPU commands; never blocks on GPU.
 bool WaylandBackend::ensurePrivateGpuGl() {
+    if (!privateGpuEnabledByProp())
+        return false;
+
     if (mPrivateGpuChecked)
         return mPrivateGpuSupported;
     mPrivateGpuChecked = true;
@@ -1317,7 +1327,7 @@ Error WaylandBackend::present(Hwc2Display& display) {
     }
 
     std::scoped_lock lock(mDisplay->windowsMutex);
-    const bool usePrivateGpu = property_get_bool("fde.hwc.private_gpu", true) &&
+    const bool usePrivateGpu = privateGpuEnabledByProp() &&
             !mUseSubsurface && mDisplay->dmabuf != nullptr &&
             mDisplay->gtype == GRALLOC_GBM;
     if (!usePrivateGpu && !mPrivatePool.empty()) {
