@@ -373,6 +373,12 @@ class Hwc2Device : public hwc2_device_t {
     // Creates a present fence on the sw_sync timeline.
     int createPresentFence();
 
+    // Backend-provided present fence (e.g. a GPU dma-fence from an EGL native
+    // fence sync). Takes ownership of fd and takes precedence over
+    // createPresentFence() for the next presentDisplay() return.
+    void setPresentFenceFd(int fd);
+    int takePresentFenceFd();
+
     static inline Hwc2Device* fromDevice(hwc2_device_t* device) {
         return static_cast<Hwc2Device*>(device);
     }
@@ -426,10 +432,10 @@ class Hwc2Device : public hwc2_device_t {
     mutable std::recursive_mutex mStateMutex;
     std::map<hwc2_display_t, std::shared_ptr<Hwc2Display>> mDisplays;
 
-    // ÉÏÒ»´ÎÍâ²¿ÆÁ hotplug(false) ·¢³öµÄÊ±¿Ì(steady_clock ºÁÃë)¡£
-    // openExternalDisplay ÒÔ´ËÇ¿ÖÆÓëÉÏ´Î¹Ø±Õ±£³Ö×îÐ¡¼ä¸ô,·ÀÖ¹ hotplug(true)
-    // ÂäÈë SF ¶ÔÉÏÒ»¸ö display µÄÑÓ³Ù²ð³ý´°¿ÚÔì³ÉÁ½²àÉúËÀÅÐ¶¨ÓÀ¾Ã·Ö²æ
-    // (Ïê¼û openExternalDisplay ÄÚµÄ×¢ÊÍ)¡£atomic:ÔÚÄÃ mStateMutex Ö®Ç°¶Á¡£
+    // ï¿½ï¿½Ò»ï¿½ï¿½ï¿½â²¿ï¿½ï¿½ hotplug(false) ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ê±ï¿½ï¿½(steady_clock ï¿½ï¿½ï¿½ï¿½)ï¿½ï¿½
+    // openExternalDisplay ï¿½Ô´ï¿½Ç¿ï¿½ï¿½ï¿½ï¿½ï¿½Ï´Î¹Ø±Õ±ï¿½ï¿½ï¿½ï¿½ï¿½Ð¡ï¿½ï¿½ï¿½,ï¿½ï¿½Ö¹ hotplug(true)
+    // ï¿½ï¿½ï¿½ï¿½ SF ï¿½ï¿½ï¿½ï¿½Ò»ï¿½ï¿½ display ï¿½ï¿½ï¿½Ó³Ù²ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ð¶ï¿½ï¿½ï¿½ï¿½Ã·Ö²ï¿½
+    // (ï¿½ï¿½ï¿½ openExternalDisplay ï¿½Úµï¿½×¢ï¿½ï¿½)ï¿½ï¿½atomic:ï¿½ï¿½ï¿½ï¿½ mStateMutex Ö®Ç°ï¿½ï¿½ï¿½ï¿½
     std::atomic<int64_t> mLastExternalCloseMs{0};
 
     struct CallbackInfo {
@@ -453,6 +459,7 @@ class Hwc2Device : public hwc2_device_t {
 
     int mTimelineFd = -1;
     int mNextSyncPoint = 1;
+    int mPresentFenceFd = -1;
     // Set once a present fence could not be created, so the error is logged
     // only once instead of on every frame
     bool mPresentFenceErrorLogged = false;

@@ -14,6 +14,16 @@
  * limitations under the License.
  */
 
+#include <fcntl.h>
+#include <sys/stat.h>
+
+    // One-time diagnostic for the sw_sync source. libsync first tries
+    // /sys/kernel/debug/sync/sw_sync and falls back to /dev/sw_sync; when the
+    // fallback has to kick in, record why the sysfs path was rejected (DAC
+    // permissions, an SELinux label the composer domain cannot access, or a
+    // different mount namespace). errno from sw_sync_timeline_create itself
+    // is useless here since it belongs to whichever open failed last.
+
 #include "hwc2_device.h"
 
 #include <errno.h>
@@ -21,9 +31,6 @@
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <unistd.h>
-
-#include <fcntl.h>
-#include <sys/stat.h>
 
 #include <algorithm>
 #include <chrono>
@@ -361,7 +368,10 @@ Error Hwc2Display::present(int32_t* outRetireFence) {
 
     mValidated = false;
     resetGeometryChanged();
-    *outRetireFence = mDevice.createPresentFence();
+    *outRetireFence = mDevice.takePresentFenceFd();
+    if (*outRetireFence < 0) {
+        *outRetireFence = mDevice.createPresentFence();
+    }
     return error;
 }
 
@@ -482,29 +492,6 @@ Hwc2Device::Hwc2Device(std::unique_ptr<Hwc2Backend> backend, void* primaryBacken
               strerror(errno));
     }
 
-    // One-time diagnostic for the sw_sync source. libsync first tries
-    // /sys/kernel/debug/sync/sw_sync and falls back to /dev/sw_sync; when the
-    // fallback has to kick in, record why the sysfs path was rejected (DAC
-    // permissions, an SELinux label the composer domain cannot access, or a
-    // different mount namespace). errno from sw_sync_timeline_create itself
-    // is useless here since it belongs to whichever open failed last.
-    {
-        const char* sysPath = "/sys/kernel/debug/sync/sw_sync";
-        struct stat st;
-        if (stat(sysPath, &st) == 0) {
-            const int fd = open(sysPath, O_RDWR);
-            ALOGI("sw_sync sysfs path: mode=%o uid=%u gid=%u, open=%s; hal uid=%d",
-                  st.st_mode & 07777, st.st_uid, st.st_gid,
-                  fd >= 0 ? "ok" : strerror(errno), geteuid());
-            if (fd >= 0) {
-                close(fd);
-            }
-        } else {
-            ALOGI("sw_sync sysfs path unavailable: %s; hal uid=%d", strerror(errno),
-                  geteuid());
-        }
-    }
-
     struct timespec rt;
     if (clock_gettime(CLOCK_MONOTONIC, &rt) == -1) {
         ALOGE("%s:%d error in clock_gettime: %s", __FILE__, __LINE__, strerror(errno));
@@ -528,6 +515,9 @@ Hwc2Device::~Hwc2Device() {
     pthread_mutex_destroy(&mVsyncLock);
     if (mTimelineFd >= 0) {
         close(mTimelineFd);
+    }
+    if (mPresentFenceFd >= 0) {
+        close(mPresentFenceFd);
     }
 }
 
@@ -738,6 +728,19 @@ void Hwc2Device::hotplugEvent(hwc2_display_t displayId, bool connected) {
 
     auto hotplug = reinterpret_cast<HWC2_PFN_HOTPLUG>(callbackIt->second.pointer);
     hotplug(callbackIt->second.data, displayId, connection);
+}
+
+void Hwc2Device::setPresentFenceFd(int fd) {
+    if (mPresentFenceFd >= 0) {
+        close(mPresentFenceFd);
+    }
+    mPresentFenceFd = fd;
+}
+
+int Hwc2Device::takePresentFenceFd() {
+    int fd = mPresentFenceFd;
+    mPresentFenceFd = -1;
+    return fd;
 }
 
 int Hwc2Device::createPresentFence() {
