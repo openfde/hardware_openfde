@@ -184,15 +184,21 @@ static const struct zxdg_output_v1_listener xdg_output_listener = {
 
 void
 destroy_buffer(struct buffer* buf) {
-    wl_buffer_destroy(buf->buffer);
-    if (buf->isShm)
+    if (!buf)
+        return;
+    if (buf->buffer)
+        wl_buffer_destroy(buf->buffer);
+    if (buf->isShm && buf->shm_data && buf->shm_data != MAP_FAILED)
         munmap(buf->shm_data, buf->size);
     delete buf;
 }
 
 static void
-buffer_release(void *, struct wl_buffer *)
+buffer_release(void *data, struct wl_buffer *)
 {
+    struct buffer *buf = (struct buffer *)data;
+    if (buf)
+        buf->released.store(true, std::memory_order_release);
 }
 
 static const struct wl_buffer_listener buffer_listener = {

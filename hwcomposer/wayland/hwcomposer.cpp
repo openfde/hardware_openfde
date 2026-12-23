@@ -33,6 +33,20 @@
 #include <string>
 #include <sstream>
 #include <functional>
+#include <memory>
+#include <vector>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <linux/dma-buf.h>
+#include <string.h>
+#include <dlfcn.h>
+
+#include <EGL/egl.h>
+#define EGL_EGLEXT_PROTOTYPES
+#include <EGL/eglext.h>
+#define GL_GLEXT_PROTOTYPES
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 
 #include <log/log.h>
 #include <cutils/properties.h>
@@ -77,7 +91,114 @@ using ::vendor::openfde::window::implementation::OpenfdeWindow;
 
 using namespace HWC2;
 
+// Mesa GBM (libgbm_mesa.so) is a Make-prebuilt module not visible to Soong's
+// shared_libs. Resolve its C ABI symbols via dlopen/dlsym at runtime instead,
+// avoiding any Soong module dependency and avoiding minigbm's <gbm.h> header.
+extern "C" {
+struct gbm_device;
+struct gbm_bo;
+
+struct PrivateGbmApi {
+    struct gbm_device* (*create_device)(int fd);
+    void (*device_destroy)(struct gbm_device* gbm);
+    struct gbm_bo* (*bo_create)(struct gbm_device* gbm, uint32_t width, uint32_t height,
+                                uint32_t format, uint32_t flags);
+    uint32_t (*bo_get_stride)(struct gbm_bo* bo);
+    int (*bo_get_fd)(struct gbm_bo* bo);
+    uint64_t (*bo_get_modifier)(struct gbm_bo* bo);
+    void (*bo_destroy)(struct gbm_bo* bo);
+};
+}
+
+#ifndef EGL_LINUX_DMA_BUF_EXT
+#define EGL_LINUX_DMA_BUF_EXT 0x3270
+#endif
+#ifndef EGL_LINUX_DRM_FOURCC_EXT
+#define EGL_LINUX_DRM_FOURCC_EXT 0x3271
+#endif
+#ifndef EGL_DMA_BUF_PLANE0_FD_EXT
+#define EGL_DMA_BUF_PLANE0_FD_EXT 0x3272
+#endif
+#ifndef EGL_DMA_BUF_PLANE0_OFFSET_EXT
+#define EGL_DMA_BUF_PLANE0_OFFSET_EXT 0x3273
+#endif
+#ifndef EGL_DMA_BUF_PLANE0_PITCH_EXT
+#define EGL_DMA_BUF_PLANE0_PITCH_EXT 0x3274
+#endif
+#ifndef EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
+#define EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT 0x3443
+#endif
+#ifndef EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT
+#define EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT 0x3444
+#endif
+#ifndef EGL_SYNC_NATIVE_FENCE_ANDROID
+#define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
+#endif
+#ifndef EGL_SYNC_NATIVE_FENCE_FD_ANDROID
+#define EGL_SYNC_NATIVE_FENCE_FD_ANDROID 0x3145
+#endif
+
 namespace {
+
+static const PrivateGbmApi* getPrivateGbm() {
+    struct Holder {
+        PrivateGbmApi api;
+        bool valid = false;
+    };
+    static const Holder holder = []() {
+        Holder h{};
+        void* lib = dlopen("libgbm_mesa.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) {
+            ALOGE("private-gpu: dlopen libgbm_mesa.so failed: %s", dlerror());
+            return h;
+        }
+        PrivateGbmApi a{};
+        a.create_device = (decltype(a.create_device))dlsym(lib, "gbm_create_device");
+        a.device_destroy = (decltype(a.device_destroy))dlsym(lib, "gbm_device_destroy");
+        a.bo_create = (decltype(a.bo_create))dlsym(lib, "gbm_bo_create");
+        a.bo_get_stride = (decltype(a.bo_get_stride))dlsym(lib, "gbm_bo_get_stride");
+        a.bo_get_fd = (decltype(a.bo_get_fd))dlsym(lib, "gbm_bo_get_fd");
+        a.bo_get_modifier = (decltype(a.bo_get_modifier))dlsym(lib, "gbm_bo_get_modifier");
+        a.bo_destroy = (decltype(a.bo_destroy))dlsym(lib, "gbm_bo_destroy");
+        if (!a.create_device || !a.device_destroy || !a.bo_create ||
+                !a.bo_get_stride || !a.bo_get_fd || !a.bo_get_modifier || !a.bo_destroy) {
+            ALOGE("private-gpu: dlsym failed on libgbm_mesa.so");
+            dlclose(lib);
+            return h;
+        }
+        h.api = a;
+        h.valid = true;
+        // Keep dlopen handle open for the lifetime of the process.
+        return h;
+    }();
+    return holder.valid ? &holder.api : nullptr;
+}
+
+constexpr uint32_t kGbmUseScanout = 1u << 0;
+constexpr uint32_t kGbmUseRendering = 1u << 2;
+constexpr uint32_t kGbmUseLinear = 1u << 4;
+
+struct PrivateGpuSlot {
+    struct gbm_bo* bo = nullptr;
+    int prime_fd = -1;
+    uint32_t byte_stride = 0;
+    uint64_t modifier = DRM_FORMAT_MOD_INVALID;
+    struct buffer* wl_buf = nullptr;
+    GLuint dst_fbo = 0;
+    GLuint dst_tex = 0;
+};
+
+enum class PrivateGpuPickAction {
+    Ready,
+    SkipFrame,
+    Fallback,
+};
+
+struct PrivateGpuPick {
+    PrivateGpuPickAction action = PrivateGpuPickAction::Fallback;
+    PrivateGpuSlot* slot = nullptr;
+    int retireFence = -1;
+};
 
 class WaylandBackend : public Hwc2Backend {
   public:
@@ -85,6 +206,7 @@ class WaylandBackend : public Hwc2Backend {
         : mDisplay(display), mUseSubsurface(useSubsurface), mMultiWindows(multiWindows) {}
 
     ~WaylandBackend() override {
+        releasePrivatePool();
         for (auto& pair : mDisplay->buffer_map) {
             if (pair.second) {
                 destroy_buffer(pair.second);
@@ -136,6 +258,11 @@ class WaylandBackend : public Hwc2Backend {
     bool updateCursorSurface(Hwc2Layer& layer);
     void eraseCursorLayerBuffer(buffer_handle_t handle);
 
+    bool ensurePrivateGpuGl();
+    bool allocatePrivatePool(int w, int h, int count);
+    void releasePrivatePool();
+    PrivateGpuPick acquirePrivateGpuFrame(buffer_handle_t handle, int acquireFence);
+
     static void* waylandThreadEntry(void* data);
     static void* windowServiceThreadEntry(void* data);
 
@@ -149,6 +276,25 @@ class WaylandBackend : public Hwc2Backend {
     pthread_t mWaylandThread = 0;
     pthread_t mWindowServiceThread = 0;
     pthread_t mEglWorkerThread = 0;
+
+    // HWC-owned private GBM dmabuf ring. Presented buffers never belong to SF.
+    // All fields below are guarded by mDisplay->windowsMutex except GL fields,
+    // which are only touched on mEglWorkerThread while the caller waits on
+    // display->egl_done (CPU never waits for GPU completion).
+    std::vector<std::unique_ptr<PrivateGpuSlot>> mPrivatePool;
+    int mPrivatePoolW = 0;
+    int mPrivatePoolH = 0;
+    size_t mPoolScanStart = 0;
+    uint64_t mPrivatePresented = 0;
+    uint64_t mPrivateSkipped = 0;
+    int64_t mLastSkipLogMs = 0;
+    struct gbm_device* mGbm = nullptr;
+    int mGbmFd = -1;
+    bool mPrivateGpuChecked = false;
+    bool mPrivateGpuSupported = false;
+    GLuint mQuadProg = 0;
+    GLint mQuadPosLoc = -1;
+    GLint mQuadTexLoc = -1;
 };
 
 static void setupViewportDestination(wp_viewport* viewport, hwc_rect_t frame,
@@ -194,7 +340,8 @@ bool WaylandBackend::updateCursorSurface(Hwc2Layer& layer) {
         if (mDisplay->additional_refresh_cursor_times > 60) {
             return true;
         }
-        eraseCursorLayerBuffer(layer.buffer());
+        // Reuse the cached wl_buffer for this handle; destroying it every
+        // refresh churns Wayland objects while cursor_surface still holds it.
     }
 
     struct buffer* buf = getWlBuffer(layer.buffer(), layer.getHandleExt(),
@@ -518,6 +665,524 @@ static const struct wp_presentation_feedback_listener feedback_listener = {
     feedback_discarded
 };
 
+static EGLImageKHR createDmabufEglImage(EGLDisplay dpy, int width, int height,
+                                        uint32_t fourcc, int fd, uint32_t pitch,
+                                        uint64_t modifier) {
+    EGLint attrs[28];
+    int n = 0;
+    attrs[n++] = EGL_WIDTH;
+    attrs[n++] = width;
+    attrs[n++] = EGL_HEIGHT;
+    attrs[n++] = height;
+    attrs[n++] = EGL_LINUX_DRM_FOURCC_EXT;
+    attrs[n++] = (EGLint)fourcc;
+    attrs[n++] = EGL_DMA_BUF_PLANE0_FD_EXT;
+    attrs[n++] = fd;
+    attrs[n++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT;
+    attrs[n++] = 0;
+    attrs[n++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
+    attrs[n++] = (EGLint)pitch;
+    if (modifier != DRM_FORMAT_MOD_INVALID) {
+        attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
+        attrs[n++] = (EGLint)(modifier & 0xffffffffu);
+        attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
+        attrs[n++] = (EGLint)((modifier >> 32) & 0xffffffffu);
+    }
+    attrs[n++] = EGL_NONE;
+    return eglCreateImageKHR(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
+}
+
+static const char kPrivateQuadVs[] =
+        "attribute vec2 a_pos;\n"
+        "varying vec2 v_uv;\n"
+        "void main() {\n"
+        "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+        "  v_uv = a_pos * 0.5 + 0.5;\n"
+        "}\n";
+
+static const char kPrivateQuadFs[] =
+        "precision mediump float;\n"
+        "varying vec2 v_uv;\n"
+        "uniform sampler2D s_tex;\n"
+        "void main() {\n"
+        "  gl_FragColor = texture2D(s_tex, v_uv);\n"
+        "}\n";
+
+static GLuint compilePrivateShader(GLenum type, const char* src) {
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &src, nullptr);
+    glCompileShader(shader);
+    GLint ok = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        char info[512];
+        GLsizei len = 0;
+        glGetShaderInfoLog(shader, sizeof(info), &len, info);
+        info[len < (GLsizei)sizeof(info) ? len : (GLsizei)sizeof(info) - 1] = '\0';
+        ALOGE("private-gpu: shader compile failed: %s", info);
+        glDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+// Runs on the EGL worker thread. Only queues GPU commands; never blocks on GPU.
+bool WaylandBackend::ensurePrivateGpuGl() {
+    if (mPrivateGpuChecked)
+        return mPrivateGpuSupported;
+    mPrivateGpuChecked = true;
+    mPrivateGpuSupported = false;
+
+    const char* exts = eglQueryString(mDisplay->egl_dpy, EGL_EXTENSIONS);
+    const bool hasDmabuf = exts && strstr(exts, "EGL_EXT_image_dma_buf_import") != nullptr;
+    const bool hasFence = exts && strstr(exts, "EGL_ANDROID_native_fence_sync") != nullptr;
+    const bool hasWait = exts && strstr(exts, "EGL_KHR_wait_sync") != nullptr;
+    if (!hasDmabuf || !hasFence || !hasWait) {
+        ALOGE("private-gpu: missing EGL extensions (dmabuf=%d fence=%d wait=%d)",
+              (int)hasDmabuf, (int)hasFence, (int)hasWait);
+        return false;
+    }
+
+    GLuint vs = compilePrivateShader(GL_VERTEX_SHADER, kPrivateQuadVs);
+    GLuint fs = compilePrivateShader(GL_FRAGMENT_SHADER, kPrivateQuadFs);
+    if (!vs || !fs) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        return false;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (linked != GL_TRUE) {
+        char info[512];
+        GLsizei len = 0;
+        glGetProgramInfoLog(prog, sizeof(info), &len, info);
+        info[len < (GLsizei)sizeof(info) ? len : (GLsizei)sizeof(info) - 1] = '\0';
+        ALOGE("private-gpu: program link failed: %s", info);
+        glDeleteProgram(prog);
+        return false;
+    }
+    mQuadProg = prog;
+    mQuadPosLoc = glGetAttribLocation(prog, "a_pos");
+    mQuadTexLoc = glGetUniformLocation(prog, "s_tex");
+    if (mQuadPosLoc < 0 || mQuadTexLoc < 0) {
+        ALOGE("private-gpu: missing shader attributes/uniforms");
+        return false;
+    }
+    mPrivateGpuSupported = true;
+    ALOGW("private-gpu: ACTIVE (HWC-owned GBM dmabuf pool + GPU async blit, non-blocking present)");
+    return true;
+}
+
+void WaylandBackend::releasePrivatePool() {
+    if (mPrivatePool.empty() && !mGbm)
+        return;
+
+    auto slots = std::make_shared<std::vector<std::unique_ptr<PrivateGpuSlot>>>(
+            std::move(mPrivatePool));
+    mPrivatePool.clear();
+    mPrivatePoolW = 0;
+    mPrivatePoolH = 0;
+    mPoolScanStart = 0;
+
+    for (auto& s : *slots) {
+        if (s->wl_buf) {
+            destroy_buffer(s->wl_buf);
+            s->wl_buf = nullptr;
+        }
+    }
+    wl_display_flush(mDisplay->display);
+
+    const PrivateGbmApi* g = getPrivateGbm();
+    if (mEglWorkerThread != 0) {
+        mDisplay->egl_work_queue.push_back([this, slots, g]() mutable {
+            if (!g)
+                return;
+            for (auto& s : *slots) {
+                if (s->dst_fbo) {
+                    glDeleteFramebuffers(1, &s->dst_fbo);
+                    s->dst_fbo = 0;
+                }
+                if (s->dst_tex) {
+                    glDeleteTextures(1, &s->dst_tex);
+                    s->dst_tex = 0;
+                }
+                if (s->bo) {
+                    g->bo_destroy(s->bo);
+                    s->bo = nullptr;
+                }
+            }
+            if (mGbm) {
+                g->device_destroy(mGbm);
+                mGbm = nullptr;
+            }
+        });
+        sem_post(&mDisplay->egl_go);
+        sem_wait(&mDisplay->egl_done);
+    } else if (g) {
+        for (auto& s : *slots) {
+            if (s->bo) {
+                g->bo_destroy(s->bo);
+                s->bo = nullptr;
+            }
+        }
+        if (mGbm) {
+            g->device_destroy(mGbm);
+            mGbm = nullptr;
+        }
+    }
+    for (auto& s : *slots) {
+        if (s->prime_fd >= 0) {
+            close(s->prime_fd);
+            s->prime_fd = -1;
+        }
+    }
+    if (mGbmFd >= 0) {
+        close(mGbmFd);
+        mGbmFd = -1;
+    }
+}
+
+bool WaylandBackend::allocatePrivatePool(int w, int h, int count) {
+    releasePrivatePool();
+
+    auto cand = std::make_shared<std::vector<std::unique_ptr<PrivateGpuSlot>>>();
+    for (int i = 0; i < count; i++)
+        cand->emplace_back(new PrivateGpuSlot());
+
+    if (mEglWorkerThread != 0) {
+        mDisplay->egl_work_queue.push_back([this, w, h, cand]() mutable {
+            const PrivateGbmApi* g = getPrivateGbm();
+            if (!g || !ensurePrivateGpuGl())
+                return;
+            if (!mGbm) {
+                char path[PROPERTY_VALUE_MAX];
+                property_get("gralloc.gbm.device", path, "/dev/dri/renderD128");
+                mGbmFd = open(path, O_RDWR | O_CLOEXEC);
+                if (mGbmFd < 0 || !(mGbm = g->create_device(mGbmFd))) {
+                    ALOGE("private-gpu: failed to create GBM device on %s (%s)",
+                          path, strerror(errno));
+                    if (mGbmFd >= 0) close(mGbmFd);
+                    mGbmFd = -1;
+                    mGbm = nullptr;
+                    return;
+                }
+            }
+
+            GLint prevFbo = 0, prevTex = 0;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+
+            for (auto& s : *cand) {
+                s->bo = g->bo_create(mGbm, (uint32_t)w, (uint32_t)h, DRM_FORMAT_ARGB8888,
+                                     kGbmUseRendering | kGbmUseScanout | kGbmUseLinear);
+                if (!s->bo)
+                    s->bo = g->bo_create(mGbm, (uint32_t)w, (uint32_t)h, DRM_FORMAT_ARGB8888,
+                                         kGbmUseRendering | kGbmUseLinear);
+                if (!s->bo)
+                    s->bo = g->bo_create(mGbm, (uint32_t)w, (uint32_t)h, DRM_FORMAT_ARGB8888,
+                                         kGbmUseRendering);
+                if (!s->bo) {
+                    ALOGE("private-gpu: gbm_bo_create failed %dx%d", w, h);
+                    continue;
+                }
+                s->prime_fd = g->bo_get_fd(s->bo);
+                s->byte_stride = g->bo_get_stride(s->bo);
+                s->modifier = g->bo_get_modifier(s->bo);
+                if (s->prime_fd < 0 || s->byte_stride < (uint32_t)(w * 4)) {
+                    ALOGE("private-gpu: invalid BO fd/stride: fd=%d stride=%u",
+                          s->prime_fd, s->byte_stride);
+                    if (s->prime_fd >= 0) close(s->prime_fd);
+                    s->prime_fd = -1;
+                    g->bo_destroy(s->bo);
+                    s->bo = nullptr;
+                    continue;
+                }
+
+                EGLImageKHR img = createDmabufEglImage(mDisplay->egl_dpy, w, h,
+                        DRM_FORMAT_ARGB8888, s->prime_fd, s->byte_stride, s->modifier);
+                if (img == EGL_NO_IMAGE_KHR) {
+                    ALOGE("private-gpu: dst eglCreateImageKHR failed: 0x%x", eglGetError());
+                    close(s->prime_fd);
+                    s->prime_fd = -1;
+                    g->bo_destroy(s->bo);
+                    s->bo = nullptr;
+                    continue;
+                }
+                glGenTextures(1, &s->dst_tex);
+                glBindTexture(GL_TEXTURE_2D, s->dst_tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, img);
+                eglDestroyImageKHR(mDisplay->egl_dpy, img);
+
+                glGenFramebuffers(1, &s->dst_fbo);
+                glBindFramebuffer(GL_FRAMEBUFFER, s->dst_fbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                       GL_TEXTURE_2D, s->dst_tex, 0);
+                if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                    ALOGE("private-gpu: dst FBO incomplete");
+                    glDeleteFramebuffers(1, &s->dst_fbo);
+                    s->dst_fbo = 0;
+                    glDeleteTextures(1, &s->dst_tex);
+                    s->dst_tex = 0;
+                    close(s->prime_fd);
+                    s->prime_fd = -1;
+                    g->bo_destroy(s->bo);
+                    s->bo = nullptr;
+                }
+            }
+
+            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+            glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
+        });
+        sem_post(&mDisplay->egl_go);
+        sem_wait(&mDisplay->egl_done);
+    }
+
+    for (auto& s : *cand) {
+        if (!s->bo || s->prime_fd < 0 || !s->dst_fbo || !s->dst_tex)
+            continue;
+        struct buffer* wbuf = new struct buffer();
+        int ret = create_dmabuf_wl_buffer(mDisplay, wbuf, w, h, HAL_PIXEL_FORMAT_BGRA_8888,
+                                          (int)DRM_FORMAT_ARGB8888, s->prime_fd,
+                                          (int)(s->byte_stride / 4), (int)s->byte_stride,
+                                          0, s->modifier, nullptr);
+        if (ret != 0 || !wbuf->buffer) {
+            ALOGE("private-gpu: failed to create private wl_buffer");
+            destroy_buffer(wbuf);
+            continue;
+        }
+        wbuf->isShm = false;
+        s->wl_buf = wbuf;
+        mPrivatePool.push_back(std::move(s));
+    }
+
+    // Free resources for candidate slots that did not make it into the pool.
+    bool hasLeftover = false;
+    for (auto& s : *cand)
+        if (s->bo || s->dst_fbo || s->dst_tex)
+            hasLeftover = true;
+    if (hasLeftover) {
+        const PrivateGbmApi* g = getPrivateGbm();
+        if (mEglWorkerThread != 0 && g) {
+            mDisplay->egl_work_queue.push_back([cand, g]() mutable {
+                for (auto& s : *cand) {
+                    if (s->dst_fbo) glDeleteFramebuffers(1, &s->dst_fbo);
+                    if (s->dst_tex) glDeleteTextures(1, &s->dst_tex);
+                    if (s->bo) g->bo_destroy(s->bo);
+                    s->dst_fbo = 0;
+                    s->dst_tex = 0;
+                    s->bo = nullptr;
+                }
+            });
+            sem_post(&mDisplay->egl_go);
+            sem_wait(&mDisplay->egl_done);
+        }
+        for (auto& s : *cand) {
+            if (s->prime_fd >= 0) close(s->prime_fd);
+            s->prime_fd = -1;
+        }
+    }
+
+    mPrivatePoolW = w;
+    mPrivatePoolH = h;
+    mPoolScanStart = 0;
+    ALOGW("private-gpu: pool allocated %zu/%d private GBM dmabufs %dx%d",
+          mPrivatePool.size(), count, w, h);
+    return !mPrivatePool.empty();
+}
+
+PrivateGpuPick WaylandBackend::acquirePrivateGpuFrame(buffer_handle_t handle,
+                                                      int acquireFence) {
+    PrivateGpuPick out;
+    if (!handle || !mDisplay->dmabuf)
+        return out;
+
+    const struct gralloc_handle_t* sh = (const struct gralloc_handle_t*)handle;
+    uint32_t fourcc = 0;
+    switch (sh->format) {
+        case HAL_PIXEL_FORMAT_BGRA_8888: fourcc = DRM_FORMAT_ARGB8888; break;
+        case HAL_PIXEL_FORMAT_RGBA_8888: fourcc = DRM_FORMAT_ABGR8888; break;
+        case HAL_PIXEL_FORMAT_RGBX_8888: fourcc = DRM_FORMAT_XBGR8888; break;
+        default:
+            return out;
+    }
+    const int w = (int)sh->width;
+    const int h = (int)sh->height;
+    const uint32_t pitch = sh->stride;
+    const uint64_t mod = sh->modifier;
+    const int srcFd = sh->prime_fd;
+    if (srcFd < 0 || w <= 0 || h <= 0 || pitch < (uint32_t)(w * 4))
+        return out;
+
+    int poolSize = property_get_int32("fde.hwc.private_gpu_pool", 5);
+    if (poolSize < 3) poolSize = 3;
+    if (poolSize > 8) poolSize = 8;
+
+    if (mPrivatePool.empty() || mPrivatePoolW != w || mPrivatePoolH != h ||
+            (int)mPrivatePool.size() != poolSize) {
+        if (!allocatePrivatePool(w, h, poolSize))
+            return out;
+    }
+
+    size_t poolSz = mPrivatePool.size();
+    size_t idx = poolSz;
+    for (size_t k = 0; k < poolSz; k++) {
+        size_t i = (mPoolScanStart + k) % poolSz;
+        if (mPrivatePool[i]->wl_buf &&
+                mPrivatePool[i]->wl_buf->released.load(std::memory_order_acquire)) {
+            idx = i;
+            break;
+        }
+    }
+
+    if (idx == poolSz) {
+        // Compositor is holding every private buffer right now. Drop this
+        // present without sleeping/blocking SF and without touching any buffer
+        // the compositor can see. The last committed frame stays on screen.
+        mPrivateSkipped++;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t nowMs = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        if (nowMs - mLastSkipLogMs >= 2000) {
+            mLastSkipLogMs = nowMs;
+            ALOGW("private-gpu: pool busy, skip frame (skipped=%llu presented=%llu pool=%zu)",
+                  (unsigned long long)mPrivateSkipped,
+                  (unsigned long long)mPrivatePresented, poolSz);
+        }
+        out.action = PrivateGpuPickAction::SkipFrame;
+        return out;
+    }
+    mPoolScanStart = (idx + 1) % poolSz;
+
+    PrivateGpuSlot* slot = mPrivatePool[idx].get();
+    auto retireFd = std::make_shared<int>(-1);
+    auto ok = std::make_shared<bool>(false);
+
+    mDisplay->egl_work_queue.push_back(
+            [this, slot, srcFd, fourcc, w, h, pitch, mod, acquireFence, retireFd, ok]() mutable {
+        EGLDisplay dpy = mDisplay->egl_dpy;
+        (void)glGetError();
+
+        GLint prevFbo = 0, prevTex = 0, prevProg = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+        GLboolean prevBlend = glIsEnabled(GL_BLEND);
+
+        EGLImageKHR srcImg = createDmabufEglImage(dpy, w, h, fourcc, srcFd, pitch, mod);
+        if (srcImg == EGL_NO_IMAGE_KHR) {
+            ALOGE("private-gpu: src eglCreateImageKHR failed: 0x%x", eglGetError());
+            return;
+        }
+        GLuint srcTex = 0;
+        glGenTextures(1, &srcTex);
+        glBindTexture(GL_TEXTURE_2D, srcTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, srcImg);
+        eglDestroyImageKHR(dpy, srcImg);
+        if (glGetError() != GL_NO_ERROR) {
+            ALOGE("private-gpu: source texture binding failed");
+            glDeleteTextures(1, &srcTex);
+            glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
+            return;
+        }
+
+        // Honor SurfaceFlinger's acquire fence on the GPU timeline only: the
+        // CPU thread never sleeps on it. EGLSyncKHR takes ownership of dup'd fd.
+        if (acquireFence >= 0) {
+            int afd = dup(acquireFence);
+            if (afd >= 0) {
+                EGLint aattrs[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, (EGLint)afd, EGL_NONE };
+                EGLSyncKHR async = eglCreateSyncKHR(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, aattrs);
+                if (async != EGL_NO_SYNC_KHR) {
+                    (void)eglWaitSyncKHR(dpy, async, 0);
+                    eglDestroySyncKHR(dpy, async);
+                } else {
+                    close(afd);
+                }
+            }
+        }
+
+        glBindFramebuffer(GL_FRAMEBUFFER, slot->dst_fbo);
+        glViewport(0, 0, mPrivatePoolW, mPrivatePoolH);
+        glDisable(GL_BLEND);
+        glUseProgram(mQuadProg);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, srcTex);
+        glUniform1i(mQuadTexLoc, 0);
+
+        static const float kQuadVerts[12] = {
+            -1.f, -1.f,  1.f, -1.f, -1.f,  1.f,
+            -1.f,  1.f,  1.f, -1.f,  1.f,  1.f
+        };
+        glEnableVertexAttribArray((GLuint)mQuadPosLoc);
+        glVertexAttribPointer((GLuint)mQuadPosLoc, 2, GL_FLOAT, GL_FALSE, 0, kQuadVerts);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDisableVertexAttribArray((GLuint)mQuadPosLoc);
+
+        *ok = (glGetError() == GL_NO_ERROR);
+
+        if (*ok) {
+            // Native fence sync right after draw: signals only once the GPU
+            // finishes this blit (source read done + private dmabuf written).
+            EGLint rattrs[] = { EGL_NONE };
+            EGLSyncKHR rsync = eglCreateSyncKHR(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, rattrs);
+            if (rsync != EGL_NO_SYNC_KHR) {
+                int rf = eglDupNativeFenceFDANDROID(dpy, rsync);
+                eglDestroySyncKHR(dpy, rsync);
+                if (rf >= 0) {
+                    // 1) Implicit sync for mutter / KMS on our private dmabuf:
+                    // do not sample until our GPU write completes.
+                    struct dma_buf_import_sync_file imp;
+                    memset(&imp, 0, sizeof(imp));
+                    imp.flags = 0;
+                    imp.fd = rf;
+                    (void)ioctl(slot->prime_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &imp);
+                    // 2) Hand a ref to SF as present/retire fence so SF never
+                    // reuses the client target buffer before our blit read it.
+                    *retireFd = rf;
+                }
+            }
+        }
+
+        glDeleteTextures(1, &srcTex);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
+        glUseProgram((GLuint)prevProg);
+        if (prevBlend == GL_TRUE)
+            glEnable(GL_BLEND);
+    });
+
+    sem_post(&mDisplay->egl_go);
+    sem_wait(&mDisplay->egl_done);
+
+    if (*ok && slot->wl_buf) {
+        mPrivatePresented++;
+        out.action = PrivateGpuPickAction::Ready;
+        out.slot = slot;
+        out.retireFence = *retireFd;  // fd ownership moves to caller/SF
+        *retireFd = -1;
+        return out;
+    }
+    if (*retireFd >= 0) {
+        close(*retireFd);
+        *retireFd = -1;
+    }
+    return PrivateGpuPick();
+}
+
 Error WaylandBackend::present(Hwc2Display& display) {
     char property[PROPERTY_VALUE_MAX];
 
@@ -629,6 +1294,12 @@ Error WaylandBackend::present(Hwc2Display& display) {
     }
 
     std::scoped_lock lock(mDisplay->windowsMutex);
+    const bool usePrivateGpu = property_get_bool("fde.hwc.private_gpu", true) &&
+            !mUseSubsurface && mDisplay->dmabuf != nullptr &&
+            mDisplay->gtype == GRALLOC_GBM;
+    if (!usePrivateGpu && !mPrivatePool.empty()) {
+        releasePrivatePool();
+    }
     if (active_apps == "none") {
         // Clear all open windows
         for (auto it = mWindows.begin(); it != mWindows.end(); it++) {
@@ -768,7 +1439,7 @@ Error WaylandBackend::present(Hwc2Display& display) {
     // client target (which replaces the former HWC1 framebuffer target layer)
     auto presentOne = [&](buffer_handle_t handle, const handle_ext& ext, hwc_rect_t frame,
                           hwc_frect_t crop, Transform transform, const std::string& layer_name,
-                          int acquireFence) {
+                          int acquireFence, bool isClientTarget) {
         struct window* window = NULL;
 
         if (active_apps == "Openfde") {
@@ -885,13 +1556,35 @@ Error WaylandBackend::present(Hwc2Display& display) {
             return;
         }
 
-        struct buffer* buf = getWlBuffer(handle, ext, frame);
-        if (!buf) {
-            ALOGE("Failed to get wayland buffer");
-            if (acquireFence != -1) {
-                close(acquireFence);
+        struct buffer* buf = nullptr;
+        PrivateGpuSlot* privateSlot = nullptr;
+        int privateRetireFence = -1;
+        if (usePrivateGpu && isClientTarget) {
+            PrivateGpuPick pick = acquirePrivateGpuFrame(handle, acquireFence);
+            if (pick.action == PrivateGpuPickAction::SkipFrame) {
+                // Pool exhausted: never block SF and never overwrite a buffer
+                // mutter still owns. Last committed frame stays on screen.
+                if (acquireFence != -1) {
+                    close(acquireFence);
+                }
+                return;
             }
-            return;
+            if (pick.action == PrivateGpuPickAction::Ready) {
+                buf = pick.slot->wl_buf;
+                privateSlot = pick.slot;
+                privateRetireFence = pick.retireFence;
+            }
+        }
+        if (!buf) {
+            buf = getWlBuffer(handle, ext, frame);
+            if (!buf) {
+                ALOGE("Failed to get wayland buffer");
+                if (privateRetireFence >= 0) close(privateRetireFence);
+                if (acquireFence != -1) {
+                    close(acquireFence);
+                }
+                return;
+            }
         }
 
         // The client target replaces the client-composited layer range
@@ -899,6 +1592,7 @@ Error WaylandBackend::present(Hwc2Display& display) {
                                                 mUseSubsurface);
         if (!surface) {
             ALOGE("Failed to get surface");
+            if (privateRetireFence >= 0) close(privateRetireFence);
             if (acquireFence != -1) {
                 close(acquireFence);
             }
@@ -907,6 +1601,8 @@ Error WaylandBackend::present(Hwc2Display& display) {
         window->last_layer_buffer = buf;
         window->lastLayer++;
 
+        if (privateSlot)
+            buf->released.store(false, std::memory_order_release);
         wl_surface_attach(surface, buf->buffer, 0, 0);
         if (wl_surface_get_version(surface) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION)
             wl_surface_damage_buffer(surface, 0, 0, buf->width, buf->height);
@@ -952,6 +1648,20 @@ Error WaylandBackend::present(Hwc2Display& display) {
 
         wl_surface_commit(surface);
 
+        if (privateSlot) {
+            // GPU draw is already queued and mutter waits on the dmabuf write
+            // fence. Give SF the post-blit native fence as retire fence so it
+            // only reuses the source client target after our blit finished.
+            if (privateRetireFence >= 0) {
+                if (mDevice) {
+                    mDevice->setPresentFenceFd(privateRetireFence);
+                } else {
+                    close(privateRetireFence);
+                }
+                privateRetireFence = -1;
+            }
+        }
+
         if (window->snapshot_buffer) {
             // Snapshot buffer should be detached by now, clean up
             destroy_buffer(window->snapshot_buffer);
@@ -959,7 +1669,7 @@ Error WaylandBackend::present(Hwc2Display& display) {
         }
 
         const int kAcquireWarningMS = 100;
-        int fenceErr = sync_wait(acquireFence, kAcquireWarningMS);
+        int fenceErr = privateSlot ? 0 : sync_wait(acquireFence, kAcquireWarningMS);
         if (fenceErr < 0 && errno == ETIME) {
             ALOGE("hwcomposer waited on fence %d for %d ms (%s)",
                 acquireFence, kAcquireWarningMS,
@@ -981,19 +1691,22 @@ Error WaylandBackend::present(Hwc2Display& display) {
             presentOne(display.clientTarget(), display.clientTargetExt(),
                        {0, 0, mDisplay->width, mDisplay->height},
                        {0.0f, 0.0f, (float)mDisplay->width, (float)mDisplay->height},
-                       Transform::None, "", display.takeClientTargetAcquireFence());
+                       Transform::None, "", display.takeClientTargetAcquireFence(), true);
             continue;
         }
         if (clientRange.first >= 0 && hwcLayer->compositionType() == Composition::Client) {
             // client-composited layers are already in the client target
             continue;
         }
-        if (hwcLayer->compositionType() != Composition::Device || !hwcLayer->buffer()) {
+        // Cursor layers are presented exclusively on mDisplay->cursor_surface
+        // by updateCursorSurface(); never attach them to the main window surface.
+        if (hwcLayer->compositionType() != Composition::Device || !hwcLayer->buffer() ||
+                isCursorLayer(hwcLayer->getName())) {
             continue;
         }
         presentOne(hwcLayer->buffer(), hwcLayer->getHandleExt(), hwcLayer->displayFrame(),
                    hwcLayer->sourceCrop(), hwcLayer->transform(), hwcLayer->getName(),
-                   hwcLayer->takeAcquireFence());
+                   hwcLayer->takeAcquireFence(), false);
     }
 
     if (!mUseSubsurface && hasClientTarget) {
@@ -1002,7 +1715,7 @@ Error WaylandBackend::present(Hwc2Display& display) {
         presentOne(display.clientTarget(), display.clientTargetExt(),
                    {0, 0, mDisplay->width, mDisplay->height},
                    {0.0f, 0.0f, (float)mDisplay->width, (float)mDisplay->height},
-                   Transform::None, "", display.takeClientTargetAcquireFence());
+                   Transform::None, "", display.takeClientTargetAcquireFence(), true);
     }
 
     // Layers order is changed from SF so we rearrange wayland surfaces

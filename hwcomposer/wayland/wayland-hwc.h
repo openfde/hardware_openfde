@@ -270,9 +270,14 @@ struct buffer {
     int format;
     uint32_t hal_format;
 
-    bool isShm;
-    void *shm_data;
-    int size;
+    bool isShm = false;
+    void *shm_data = nullptr;
+    int size = 0;
+
+    // For HWC-owned private buffers: set to false before wl_surface_attach and
+    // set to true when the compositor sends wl_buffer.release. Also serves as
+    // a sane default for regular buffers.
+    std::atomic<bool> released{true};
 };
 
 struct window {

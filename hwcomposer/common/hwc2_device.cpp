@@ -361,7 +361,10 @@ Error Hwc2Display::present(int32_t* outRetireFence) {
 
     mValidated = false;
     resetGeometryChanged();
-    *outRetireFence = mDevice.createPresentFence();
+    *outRetireFence = mDevice.takePresentFenceFd();
+    if (*outRetireFence < 0) {
+        *outRetireFence = mDevice.createPresentFence();
+    }
     return error;
 }
 
@@ -528,6 +531,9 @@ Hwc2Device::~Hwc2Device() {
     pthread_mutex_destroy(&mVsyncLock);
     if (mTimelineFd >= 0) {
         close(mTimelineFd);
+    }
+    if (mPresentFenceFd >= 0) {
+        close(mPresentFenceFd);
     }
 }
 
@@ -716,6 +722,19 @@ void Hwc2Device::hotplugEvent(hwc2_display_t displayId, bool connected) {
 
     auto hotplug = reinterpret_cast<HWC2_PFN_HOTPLUG>(callbackIt->second.pointer);
     hotplug(callbackIt->second.data, displayId, connection);
+}
+
+void Hwc2Device::setPresentFenceFd(int fd) {
+    if (mPresentFenceFd >= 0) {
+        close(mPresentFenceFd);
+    }
+    mPresentFenceFd = fd;
+}
+
+int Hwc2Device::takePresentFenceFd() {
+    int fd = mPresentFenceFd;
+    mPresentFenceFd = -1;
+    return fd;
 }
 
 int Hwc2Device::createPresentFence() {

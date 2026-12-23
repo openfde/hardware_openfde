@@ -364,6 +364,12 @@ class Hwc2Device : public hwc2_device_t {
     // Creates a present fence on the sw_sync timeline.
     int createPresentFence();
 
+    // Backend-provided present fence (e.g. a GPU dma-fence from an EGL native
+    // fence sync). Takes ownership of fd and takes precedence over
+    // createPresentFence() for the next presentDisplay() return.
+    void setPresentFenceFd(int fd);
+    int takePresentFenceFd();
+
     static inline Hwc2Device* fromDevice(hwc2_device_t* device) {
         return static_cast<Hwc2Device*>(device);
     }
@@ -444,6 +450,7 @@ class Hwc2Device : public hwc2_device_t {
 
     int mTimelineFd = -1;
     int mNextSyncPoint = 1;
+    int mPresentFenceFd = -1;
     // Set once a present fence could not be created, so the error is logged
     // only once instead of on every frame
     bool mPresentFenceErrorLogged = false;
