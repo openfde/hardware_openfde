@@ -32,6 +32,7 @@
 #include <utility>
 
 #include <log/log.h>
+#include <cutils/properties.h>
 #include <libsync/sw_sync.h>
 #include <sync/sync.h>
 #include <system/thread_defs.h>
@@ -447,6 +448,44 @@ std::string Hwc2Backend::dump(Hwc2Display& display) {
         output << "    input_fd[" << i << "]=" << state.inputFds[i] << '\n';
     }
     return output.str();
+}
+
+bool Hwc2Backend::isCursorLayer(const std::string& layerName) {
+    return layerName.length() >= 12 && layerName.substr(0, 12) == "[BBQ] Sprite";
+}
+
+bool Hwc2Backend::skipCursorLayerInPresent(Hwc2Layer* layer) {
+    if (layer == nullptr || !isCursorLayer(layer->getName())) {
+        return false;
+    }
+    const int fence = layer->takeAcquireFence();
+    if (fence != -1) {
+        close(fence);
+    }
+    return true;
+}
+
+void Hwc2Backend::validateCursorLayers(Hwc2Display& display) {
+    bool foundCursorLayer = false;
+    for (auto* layer : display.getLayersByZ()) {
+        if (!isCursorLayer(layer->getName())) {
+            continue;
+        }
+        // The cursor layer is presented on the host cursor, not by SF GPU.
+        display.requestCompositionChange(*layer, HWC2::Composition::Device);
+        foundCursorLayer = true;
+
+        const int64_t mouseIconAddr = property_get_int64("fde.mouse_icon_addr", 0);
+        if (getCursorIconCache(display) != mouseIconAddr || forceCursorUpdate()) {
+            setCursorIconCache(display, mouseIconAddr);
+            applyCursorImage(display, *layer);
+        }
+    }
+
+    if (!foundCursorLayer && getCursorIconCache(display) != -1) {
+        hideCursorImage(display);
+        setCursorIconCache(display, -1);
+    }
 }
 
 std::string Hwc2Display::dump() {
