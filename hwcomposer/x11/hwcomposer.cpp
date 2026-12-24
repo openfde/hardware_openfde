@@ -387,16 +387,13 @@ bool X11Backend::updateCursorSurface(struct display* disp, Hwc2Layer& layer,
 
     // The cursor layer is not participating in SurfaceFlinger GPU compositing
     int64_t mouse_icon_addr = property_get_int64("fde.mouse_icon_addr", 0);
-    if (disp->mouse_icon_addr != mouse_icon_addr || mIsNvidia) {
-        disp->mouse_icon_addr = mouse_icon_addr;
-        disp->additional_refresh_cursor_times = 0;
+    if (disp->mouse_icon_addr == mouse_icon_addr && !mIsNvidia) {
+        return true;
+    }
+    disp->mouse_icon_addr = mouse_icon_addr;
+    if (mIsNvidia) {
+        // Keep the existing NVIDIA cursor buffer refresh behavior.
         eraseCursorLayerBuffer(disp, layer.buffer());
-    }else{
-        if(disp->additional_refresh_cursor_times > 60){      //Refresh the cursor three additional times
-            return true;
-        }else{
-            eraseCursorLayerBuffer(disp, layer.buffer());
-        }
     }
 
     struct buffer *buf = getX11Buffer(disp, layer.buffer(), layer.getHandleExt(),
@@ -408,7 +405,6 @@ bool X11Backend::updateCursorSurface(struct display* disp, Hwc2Layer& layer,
     int32_t icon_hotspot_x = property_get_int32("fde.mouse_icon_hotspot_x", 5);
     int32_t icon_hotspot_y = property_get_int32("fde.mouse_icon_hotspot_y", 5);
     setCustomCursor(disp, buf->xpicture, icon_hotspot_x, icon_hotspot_y, windows);
-    disp->additional_refresh_cursor_times++;
     return true;
 }
 
@@ -1653,6 +1649,15 @@ Error X11Backend::present(Hwc2Display& display) {
 
     for (size_t l = 0; l < layers.size(); l++) {
         Hwc2Layer* hwcLayer = layers[l];
+        if (isCursorLayer(hwcLayer->getName())) {
+            // Cursor is presented via updateCursorSurface (X cursor);
+            // never composite it into main windows from this pass.
+            int cursorFence = hwcLayer->takeAcquireFence();
+            if (cursorFence != -1) {
+                close(cursorFence);
+            }
+            continue;
+        }
         if ((int)l == clientRange.first && hasClientTarget) {
             // draw the client target instead of the client-composited layers
             int fence = hwcLayer->takeAcquireFence();
