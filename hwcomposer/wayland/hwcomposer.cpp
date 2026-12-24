@@ -133,8 +133,10 @@ class WaylandBackend : public Hwc2Backend {
                                hwc_rect_t fallbackFrame);
     struct wl_surface* getSurface(hwc_rect_t frame, hwc_frect_t crop, Transform transform,
                                   struct window* window, bool multi);
-    bool updateCursorSurface(Hwc2Layer& layer);
-    void eraseCursorLayerBuffer(buffer_handle_t handle);
+    bool applyCursorImage(Hwc2Display& display, Hwc2Layer& layer) override;
+    void hideCursorImage(Hwc2Display& display) override;
+    int64_t getCursorIconCache(Hwc2Display& display) override;
+    void setCursorIconCache(Hwc2Display& display, int64_t addr) override;
 
     static void* waylandThreadEntry(void* data);
     static void* windowServiceThreadEntry(void* data);
@@ -158,43 +160,9 @@ static void setupViewportDestination(wp_viewport* viewport, hwc_rect_t frame,
             fmax(1, ceil((frame.bottom - frame.top) * display->aosp_to_wl_scale_y)));
 }
 
-void WaylandBackend::eraseCursorLayerBuffer(buffer_handle_t handle) {
-    auto it = mDisplay->buffer_map.find(handle);
-    if (it != mDisplay->buffer_map.end()) {
-        destroy_buffer(it->second);
-        mDisplay->buffer_map.erase(it);
-    }
-}
-
-static bool isCursorLayer(const std::string& layerName) {
-    return layerName.length() >= 12 && layerName.substr(0, 12) == "[BBQ] Sprite";
-}
-
-bool WaylandBackend::updateCursorSurface(Hwc2Layer& layer) {
+bool WaylandBackend::applyCursorImage(Hwc2Display& /*display*/, Hwc2Layer& layer) {
     if (!mDisplay->cursor_surface) {
         return false;
-    }
-
-    const std::string& layerName = layer.getName();
-    if (!isCursorLayer(layerName)) {
-        return false;
-    }
-
-    /*
-     * To update the wayland cursor, the fde.mouse_icon_addr system property was introduced.
-     * When the internal mouse shape changes, its value will change accordingly.
-     * Its value is set by SpriteController and PointerController.
-     */
-    int64_t mouse_icon_addr = property_get_int64("fde.mouse_icon_addr", 0);
-    if (mDisplay->mouse_icon_addr != mouse_icon_addr) {
-        mDisplay->mouse_icon_addr = mouse_icon_addr;
-        mDisplay->additional_refresh_cursor_times = 0;
-        eraseCursorLayerBuffer(layer.buffer());
-    } else {
-        if (mDisplay->additional_refresh_cursor_times > 60) {
-            return true;
-        }
-        eraseCursorLayerBuffer(layer.buffer());
     }
 
     struct buffer* buf = getWlBuffer(layer.buffer(), layer.getHandleExt(),
@@ -225,9 +193,22 @@ bool WaylandBackend::updateCursorSurface(Hwc2Layer& layer) {
         wl_pointer_set_cursor(mDisplay->pointer, mDisplay->serial,
                               mDisplay->cursor_surface, icon_hotspot_x, icon_hotspot_y);
     }
-    mDisplay->additional_refresh_cursor_times++;
-
     return true;
+}
+
+void WaylandBackend::hideCursorImage(Hwc2Display& /*display*/) {
+    if (mDisplay->pointer) {
+        wl_pointer_set_cursor(mDisplay->pointer, mDisplay->serial, NULL, 0, 0);
+    }
+    ALOGI("wayland cursor hidden");
+}
+
+int64_t WaylandBackend::getCursorIconCache(Hwc2Display& /*display*/) {
+    return mDisplay->mouse_icon_addr;
+}
+
+void WaylandBackend::setCursorIconCache(Hwc2Display& /*display*/, int64_t addr) {
+    mDisplay->mouse_icon_addr = addr;
 }
 
 Error WaylandBackend::validate(Hwc2Display& display) {
@@ -235,13 +216,10 @@ Error WaylandBackend::validate(Hwc2Display& display) {
         mDisplay->geo_changed = true;
     }
 
-    bool foundCursorLayer = false;
+    validateCursorLayers(display);
+
     for (auto* layer : display.getLayersByZ()) {
         if (isCursorLayer(layer->getName())) {
-            // The cursor layer never goes through SurfaceFlinger GPU
-            // compositing; it is presented on the wayland cursor surface.
-            display.requestCompositionChange(*layer, Composition::Device);
-            foundCursorLayer |= updateCursorSurface(*layer);
             continue;
         }
 
@@ -250,14 +228,6 @@ Error WaylandBackend::validate(Hwc2Display& display) {
             desired = Composition::Client;
         }
         display.requestCompositionChange(*layer, desired);
-    }
-
-    if (!foundCursorLayer && mDisplay->mouse_icon_addr != -1) {
-        if (mDisplay->pointer) {
-            wl_pointer_set_cursor(mDisplay->pointer, mDisplay->serial, NULL, 0, 0);
-        }
-        mDisplay->mouse_icon_addr = -1;
-        ALOGI("wayland cursor hidden");
     }
 
     return Error::None;
@@ -972,6 +942,9 @@ Error WaylandBackend::present(Hwc2Display& display) {
 
     for (size_t l = 0; l < layers.size(); l++) {
         Hwc2Layer* hwcLayer = layers[l];
+        if (skipCursorLayerInPresent(hwcLayer)) {
+            continue;
+        }
         if ((int)l == clientRange.first && hasClientTarget) {
             // draw the client target instead of the client-composited layers
             int fence = hwcLayer->takeAcquireFence();

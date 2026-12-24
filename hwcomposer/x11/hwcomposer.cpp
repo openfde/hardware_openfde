@@ -195,8 +195,11 @@ class X11Backend : public Hwc2Backend {
                                   int pixel_stride);
     void* produceBGRA8888(struct display* disp, sp<android::GraphicBuffer> src_gb,
                           sp<android::GraphicBuffer> dst_gb);
-    bool updateCursorSurface(struct display* disp, Hwc2Layer& layer,
-                             std::map<std::string, struct window*>& windows);
+    bool applyCursorImage(Hwc2Display& display, Hwc2Layer& layer) override;
+    void hideCursorImage(Hwc2Display& display) override;
+    bool forceCursorUpdate() override;
+    int64_t getCursorIconCache(Hwc2Display& display) override;
+    void setCursorIconCache(Hwc2Display& display, int64_t addr) override;
     void eraseCursorLayerBuffer(struct display* disp, buffer_handle_t handle);
     void setCustomCursor(struct display* disp, Picture xpicture, int hot_x, int hot_y,
                          std::map<std::string, struct window*>& windows);
@@ -373,30 +376,13 @@ void X11Backend::eraseCursorLayerBuffer(struct display* disp, buffer_handle_t ha
     }
 }
 
-static bool isCursorLayer(const std::string& layerName) {
-    return layerName.length() >= 12 && layerName.substr(0, 12) == "[BBQ] Sprite";
-}
+bool X11Backend::applyCursorImage(Hwc2Display& display, Hwc2Layer& layer) {
+    const BackendDisplay backend = resolve(display);
+    struct display* disp = backend.disp;
+    std::map<std::string, struct window*>& windows = *backend.windows;
 
-bool X11Backend::updateCursorSurface(struct display* disp, Hwc2Layer& layer,
-                                     std::map<std::string, struct window*>& windows) {
-    const std::string& layerName = layer.getName();
-
-    if (!isCursorLayer(layerName)) {
-        return false;
-    }
-
-    // The cursor layer is not participating in SurfaceFlinger GPU compositing
-    int64_t mouse_icon_addr = property_get_int64("fde.mouse_icon_addr", 0);
-    if (disp->mouse_icon_addr != mouse_icon_addr || mIsNvidia) {
-        disp->mouse_icon_addr = mouse_icon_addr;
-        disp->additional_refresh_cursor_times = 0;
+    if (mIsNvidia) {
         eraseCursorLayerBuffer(disp, layer.buffer());
-    }else{
-        if(disp->additional_refresh_cursor_times > 60){      //Refresh the cursor three additional times
-            return true;
-        }else{
-            eraseCursorLayerBuffer(disp, layer.buffer());
-        }
     }
 
     struct buffer *buf = getX11Buffer(disp, layer.buffer(), layer.getHandleExt(),
@@ -408,26 +394,39 @@ bool X11Backend::updateCursorSurface(struct display* disp, Hwc2Layer& layer,
     int32_t icon_hotspot_x = property_get_int32("fde.mouse_icon_hotspot_x", 5);
     int32_t icon_hotspot_y = property_get_int32("fde.mouse_icon_hotspot_y", 5);
     setCustomCursor(disp, buf->xpicture, icon_hotspot_x, icon_hotspot_y, windows);
-    disp->additional_refresh_cursor_times++;
     return true;
+}
+
+void X11Backend::hideCursorImage(Hwc2Display& display) {
+    const BackendDisplay backend = resolve(display);
+    setCustomCursor(backend.disp, 0, 0, 0, *backend.windows);
+    ALOGI("x11 cursor hidden");
+}
+
+bool X11Backend::forceCursorUpdate() {
+    return mIsNvidia;
+}
+
+int64_t X11Backend::getCursorIconCache(Hwc2Display& display) {
+    return resolve(display).disp->mouse_icon_addr;
+}
+
+void X11Backend::setCursorIconCache(Hwc2Display& display, int64_t addr) {
+    resolve(display).disp->mouse_icon_addr = addr;
 }
 
 Error X11Backend::validate(Hwc2Display& display) {
     const BackendDisplay backend = resolve(display);
     struct display* disp = backend.disp;
-    std::map<std::string, struct window*>& windows = *backend.windows;
 
     if (display.geometryChanged() && mUseSubsurface) {
         disp->geo_changed = true;
     }
 
-    bool foundCursorLayer = false;
+    validateCursorLayers(display);
+
     for (auto* layer : display.getLayersByZ()) {
         if (isCursorLayer(layer->getName())) {
-            // The cursor layer never goes through SurfaceFlinger GPU
-            // compositing; it is presented as the X11 cursor.
-            display.requestCompositionChange(*layer, Composition::Device);
-            foundCursorLayer |= updateCursorSurface(disp, *layer, windows);
             continue;
         }
 
@@ -436,12 +435,6 @@ Error X11Backend::validate(Hwc2Display& display) {
             desired = Composition::Client;
         }
         display.requestCompositionChange(*layer, desired);
-    }
-
-    if (!foundCursorLayer && disp->mouse_icon_addr != -1) {
-        setCustomCursor(disp, 0, 0, 0, windows);
-        disp->mouse_icon_addr = -1;
-        ALOGI("x11 cursor hidden");
     }
 
     return Error::None;
@@ -1002,7 +995,7 @@ struct buffer *X11Backend::getX11Buffer(struct display* disp, buffer_handle_t ha
      * NVIDIA 走进程内 EGL + dma-buf 导入的送显路径：不需要 DRI3 pixmap /
      * XRender picture，只记录 buffer 元数据，真正上屏在 present() 末尾的
      * x11_hybris_flush() 中完成。光标层（window == NULL）仍走原来的
-     * shm + XRender 路径，由 updateCursorSurface() 设置到 X 光标。
+     * shm + XRender 路径，由 applyCursorImage() 设置到 X 光标。
      */
     if (mIsNvidia) {
         if (window != NULL && x11_hybris_get_ready(disp)) {
@@ -1653,6 +1646,9 @@ Error X11Backend::present(Hwc2Display& display) {
 
     for (size_t l = 0; l < layers.size(); l++) {
         Hwc2Layer* hwcLayer = layers[l];
+        if (skipCursorLayerInPresent(hwcLayer)) {
+            continue;
+        }
         if ((int)l == clientRange.first && hasClientTarget) {
             // draw the client target instead of the client-composited layers
             int fence = hwcLayer->takeAcquireFence();
