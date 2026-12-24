@@ -709,6 +709,28 @@ void Hwc2Device::notifyDisplayModeRequest(int32_t width, int32_t height, float r
     }
 }
 
+void Hwc2Device::setDisplayTopologyListener(DisplayTopologyListener listener) {
+    std::lock_guard<std::recursive_mutex> lock(mStateMutex);
+    mDisplayTopologyListener = std::move(listener);
+}
+
+void Hwc2Device::notifyDisplayTopologyChanged(int32_t position) {
+    DisplayTopologyListener listener;
+    {
+        std::lock_guard<std::recursive_mutex> lock(mStateMutex);
+        mLastTopologyPosition = position;
+        listener = mDisplayTopologyListener;
+    }
+    if (listener) {
+        listener(position);
+    }
+}
+
+int32_t Hwc2Device::getLastTopologyPosition() {
+    std::lock_guard<std::recursive_mutex> lock(mStateMutex);
+    return mLastTopologyPosition;
+}
+
 void Hwc2Device::hotplugEvent(hwc2_display_t displayId, bool connected) {
     int32_t connection = static_cast<int32_t>(
             connected ? HWC2::Connection::Connected : HWC2::Connection::Disconnected);
@@ -856,16 +878,15 @@ void* Hwc2Device::extensionThreadEntry(void* data) {
 
     sp<OpenfdeDisplay> service = new OpenfdeDisplay(device);
 
-    // OpenfdeDisplay implements V1_3::IOpenfdeDisplay (which extends V1_2), so its
-    // HIDL stub is registered under @1.4::IOpenfdeDisplay. HIDL serves the same
-    // object to 1.2 clients as well (the AIDL bridge's V1_2::getService() still
-    // resolves it via the interface chain), so both the existing 1.2 path and the
-    // new 1.3 registerCallback path work. The device manifest must declare
-    // vendor.openfde.display@1.3 (in addition to @1.2).
-    sp<::vendor::openfde::display::V1_4::IOpenfdeDisplay> svcV4 = service;
-    status_t status = svcV4->registerAsService();
+    // OpenfdeDisplay implements V1_5::IOpenfdeDisplay (which extends 1.4/1.3/1.2),
+    // so its HIDL stub is registered under @1.5::IOpenfdeDisplay. HIDL serves the
+    // same object to older clients via the interface chain (1.2 getService, 1.3
+    // registerCallback, 1.4 registerCallback_1_4 all still resolve). The device
+    // manifest must declare vendor.openfde.display@1.5.
+    sp<::vendor::openfde::display::V1_5::IOpenfdeDisplay> svcV5 = service;
+    status_t status = svcV5->registerAsService();
     if (status != OK) {
-        ALOGE("Could not register service for Openfde Display HAL @1.4 (%d / 0x%x).",
+        ALOGE("Could not register service for Openfde Display HAL @1.5 (%d / 0x%x).",
               status, status);
         goto shutdown;
     }
