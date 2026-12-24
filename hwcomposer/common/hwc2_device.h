@@ -186,6 +186,23 @@ class Hwc2Backend {
   protected:
     virtual Hwc2DumpState getDumpState(Hwc2Display& display) = 0;
 
+    // Shared cursor-layer policy: cursor layers ("[BBQ] Sprite...") are marked
+    // Device composition, updated only when the icon changes (or
+    // forceCursorUpdate()), and hidden when no cursor layer is present.
+    static bool isCursorLayer(const std::string& name);
+    bool skipCursorLayerInPresent(Hwc2Layer* layer);
+    void validateCursorLayers(Hwc2Display& display);
+
+    // Backend-specific cursor primitives implemented by each backend.
+    virtual bool applyCursorImage(Hwc2Display& /*display*/, Hwc2Layer& /*layer*/) { return false; }
+    virtual void hideCursorImage(Hwc2Display& /*display*/) {}
+    virtual bool forceCursorUpdate() { return false; }
+
+    // Backed by the backend's per-display mouse_icon_addr field so external
+    // updates from pointer enter/leave handlers stay visible here.
+    virtual int64_t getCursorIconCache(Hwc2Display& /*display*/) { return -1; }
+    virtual void setCursorIconCache(Hwc2Display& /*display*/, int64_t /*addr*/) {}
+
   private:
     Hwc2Device* mDevice = nullptr;
 };
