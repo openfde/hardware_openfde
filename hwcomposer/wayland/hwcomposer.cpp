@@ -186,16 +186,10 @@ bool WaylandBackend::updateCursorSurface(Hwc2Layer& layer) {
      * Its value is set by SpriteController and PointerController.
      */
     int64_t mouse_icon_addr = property_get_int64("fde.mouse_icon_addr", 0);
-    if (mDisplay->mouse_icon_addr != mouse_icon_addr) {
-        mDisplay->mouse_icon_addr = mouse_icon_addr;
-        mDisplay->additional_refresh_cursor_times = 0;
-        eraseCursorLayerBuffer(layer.buffer());
-    } else {
-        if (mDisplay->additional_refresh_cursor_times > 60) {
-            return true;
-        }
-        eraseCursorLayerBuffer(layer.buffer());
+    if (mDisplay->mouse_icon_addr == mouse_icon_addr) {
+        return true;
     }
+    mDisplay->mouse_icon_addr = mouse_icon_addr;
 
     struct buffer* buf = getWlBuffer(layer.buffer(), layer.getHandleExt(),
                                      layer.displayFrame());
@@ -972,6 +966,15 @@ Error WaylandBackend::present(Hwc2Display& display) {
 
     for (size_t l = 0; l < layers.size(); l++) {
         Hwc2Layer* hwcLayer = layers[l];
+        if (isCursorLayer(hwcLayer->getName())) {
+            // Cursor is committed only in updateCursorSurface on icon change;
+            // never present it on main window/surface from this pass.
+            int cursorFence = hwcLayer->takeAcquireFence();
+            if (cursorFence != -1) {
+                close(cursorFence);
+            }
+            continue;
+        }
         if ((int)l == clientRange.first && hasClientTarget) {
             // draw the client target instead of the client-composited layers
             int fence = hwcLayer->takeAcquireFence();
