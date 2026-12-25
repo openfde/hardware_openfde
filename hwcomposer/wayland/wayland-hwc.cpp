@@ -155,6 +155,20 @@ static void xdg_output_done(void *data, struct zxdg_output_v1 *xdg_output) {
     struct output *out = (struct output *)data;
     out->done = 1;
     output_geometry_changed(out);
+    // Wrap-up for hotplug re-plug: after all outputs are unplugged primary is
+    // NULL, and on replug nothing re-selects it, causing
+    // isExternalDisplaySupported to misclassify the sole monitor as external.
+    // Also, the change callback fired at bind time sees done == 0, so the
+    // support state cannot flip once configuration completes; do an extra
+    // re-select + callback here (when the output is truly ready). The callback's
+    // updateSupported dedups, so repeated triggering is harmless.
+    if (out->display) {
+        if (!out->display->primary)
+            find_primary(out->display);
+        if (out->display->on_external_display_changed)
+            out->display->on_external_display_changed(
+                    out->display->external_display_changed_userdata);
+    }
 }
 
 static void xdg_output_name(void *data, struct zxdg_output_v1 *xdg_output,
@@ -602,12 +616,66 @@ destroy_window(struct window *window, bool keep)
         wl_surface_destroy(window->surface);
         wl_display_flush(window->display->display);
 
-        window->display->windows.erase(window->surface);
+        // Clear all surface entries of this window from the global reverse
+        // lookup maps. Both layers/windows are keyed by wl_surface pointer, and
+        // the wayland connection's allocator recycles addresses of freed
+        // proxies: when frequently toggling the external display / app windows,
+        // a newly created surface (especially the secondary window's toplevel)
+        // can easily collide with a stale entry from a destroyed window, so
+        // pointer_handle_motion's layers[pointer_surface] offset lookup returns
+        // the old window's layer position, globally shifting reconstructed
+        // coordinates and splitting click-target display detection (left half
+        // of the external display works, right half clicks into primary). Erase
+        // the toplevel/bg/all subsurfaces one by one.
+        struct display *d = window->display;
+        d->windows.erase(window->surface);
+        d->layers.erase(window->surface);
+        if (window->bg_surface) {
+            d->windows.erase(window->bg_surface);
+            d->layers.erase(window->bg_surface);
+        }
+        for (auto it = window->surfaces.begin(); it != window->surfaces.end(); it++) {
+            d->windows.erase(it->second);
+            d->layers.erase(it->second);
+        }
     }
     if (keep)
         window->isActive = false;
     else
         delete window;
+}
+
+bool
+wl_wait_server_sync(struct display *display, int timeout_ms)
+{
+    struct wl_event_queue *queue = wl_display_create_queue(display->display);
+    if (!queue)
+        return false;
+    struct wl_callback *cb = wl_display_sync(display->display);
+    if (!cb) {
+        wl_event_queue_destroy(queue);
+        return false;
+    }
+    // Attach the sync callback to a private queue: this thread only dispatches
+    // already-read events on that queue, without interfering with the wayland
+    // dispatch thread's default queue (dispatch_queue_pending is thread-safe).
+    // The done event is distributed to the private queue by the dispatch
+    // thread's read_events; its arrival means the server has processed all
+    // requests before sync in order (fullscreen, commit, etc.).
+    wl_proxy_set_queue((struct wl_proxy *)cb, queue);
+    int waited = 0;
+    bool done = false;
+    while (waited < timeout_ms) {
+        if (wl_display_dispatch_queue_pending(display->display, queue) > 0) {
+            done = true;
+            break;
+        }
+        usleep(1000);
+        waited++;
+    }
+    wl_callback_destroy(cb);
+    wl_event_queue_destroy(queue);
+    return done;
 }
 
 static void fractional_scale_handle_preferred_scale(void *data, struct wp_fractional_scale_v1 *,
@@ -639,7 +707,8 @@ static const struct wp_fractional_scale_v1_listener fractional_scale_listener = 
 };
 
 struct window *
-create_window(struct display *display, bool use_subsurfaces, std::string appID, std::string taskID, hwc_color_t color)
+create_window(struct display *display, bool use_subsurfaces, std::string appID, std::string taskID, hwc_color_t color,
+              bool map_with_empty_input)
 {
     struct window *window = new struct window();
     if (!window)
@@ -678,6 +747,25 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
                                       { xdg_toplevel_set_title(window->xdg_toplevel, value.c_str()); });
         else
             xdg_toplevel_set_title(window->xdg_toplevel, appID.c_str());
+        if (map_with_empty_input) {
+            // For the secondary window only: map with an empty input region.
+            // create_window commits the mapped window before returning; with a
+            // non-empty input region the window first appears as a normal window
+            // on the primary output (right under the pointer) ->
+            // pointer_enter(secondary surface); when set_fullscreen then moves
+            // it to the external output, the compositor sends no leave, so
+            // pointer_surface stays stuck on the secondary surface forever —
+            // global coordinate reconstruction maps primary-screen pointers to
+            // the external display, all mouse events route to the external
+            // display, and phys_on_primary being permanently false makes the
+            // divergence-boost push Android's pointer there too, never
+            // recovering. An empty input region produces no pointer events
+            // during mapping; the caller restores the input region after the
+            // window is moved to the external output.
+            struct wl_region *empty = wl_compositor_create_region(display->compositor);
+            wl_surface_set_input_region(window->surface, empty);
+            wl_region_destroy(empty);
+        }
         if(!display->multi_windows){
             if(display->primary){
                 xdg_toplevel_set_fullscreen(window->xdg_toplevel, display->primary->wl_output);
@@ -685,6 +773,10 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
                 xdg_toplevel_set_fullscreen(window->xdg_toplevel, NULL);
             }
         }
+        // Record the window's owning output: defaults to primary; the secondary
+        // window is overwritten with mSecondaryOutput after creation (via
+        // WaylandBackend::onExternalDisplayChanged).
+        window->output = display->primary;
 
         if (appID != "Openfde")
             appID = "openfde." + appID;
@@ -716,12 +808,28 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
         window->fractional_scale = wp_fractional_scale_manager_v1_get_fractional_scale(
                 display->fractional_scale_manager, window->surface);
         wp_fractional_scale_v1_add_listener(window->fractional_scale, &fractional_scale_listener, display);
-        wl_display_roundtrip(display->display);
+        // The old implementation used wl_display_roundtrip to synchronously
+        // dispatch preferred_scale on this thread, concurrently dispatching the
+        // same queue as the wayland dispatch thread (forbidden by libwayland),
+        // causing occasional flicker when frequently opening/closing windows.
+        // Switch to single-reader cooperation: wait for the server to process
+        // the requests (preferred_scale emitted), then wait for the dispatch
+        // thread to handle the event; on timeout, fall back in
+        // finished_computing_scale just as when the compositor does not emit it.
+        int waited = 0;
+        while (!display->preferred_scale && waited < 500) {
+            wl_wait_server_sync(display, 50);
+            usleep(2000);
+            waited += 2;
+        }
     }
     finished_computing_scale(display);
 
-    /* Here we retrieve objects if executed without immed, or error */
-    wl_display_roundtrip(display->display);
+    /* Wait until the server has processed the commit and all previous requests
+     * (formerly a roundtrip, see above). The configure size callback is handled
+     * asynchronously on the dispatch thread and does not affect this — the
+     * calibrating size-fallback logic stays as before. */
+    wl_wait_server_sync(display, 100);
     wl_surface_commit(window->surface);
 
     if (calibrating) {
@@ -938,12 +1046,121 @@ pointer_handle_motion(void *data, struct wl_pointer *,
 
     if (!display->pointer_surface)
         return;
-    x = wl_fixed_to_int(sx);
-    y = wl_fixed_to_int(sy);
-    x = int(x * display->wl_to_aosp_scale_x);
-    y = int(y * display->wl_to_aosp_scale_y);
+    // ==== Global coordinate reconstruction (aligned with x11 backend px/py)====
+    // The wayland protocol has no global coordinates equivalent to X11's
+    // root_x/root_y: wl_pointer.motion only gives surface-local sx/sy. During
+    // normal movement the surface is the window on the current screen, so sx is
+    // that screen's local coordinate; but while dragging (implicit grab) events
+    // are always sent in the coordinate system of the window where the press
+    // started, so sx can exceed the window bounds and become a "global value
+    // from the origin screen". Injecting that directly would send ABS into the
+    // wrong screen's coordinate system — the cursor is clamped at the screen
+    // edge and the window following the raw coordinates drifts increasingly.
+    // Reconstruct the global coordinate in xdg_output logical desktop space,
+    // find the physical output the pointer is actually on, then convert its
+    // local logical coordinate into that output's Android AOSP coordinate
+    // space. Each output has its own AOSP/logical ratio (like x11's per-display
+    // x11_to_aosp_scale_x/y): the primary uses wl_to_aosp_scale_*, while the
+    // external uses external_aosp_width / output->logical_width. Using the
+    // primary's scale for both would misalign the external after a host mode
+    // change, because Android's external config stays fixed at creation time.
+    struct window *hover_win = nullptr;
+    {
+        std::scoped_lock lock(display->windowsMutex);
+        auto it = display->windows.find(display->pointer_surface);
+        if (it != display->windows.end())
+            hover_win = it->second;
+    }
+    struct output *org = hover_win ? hover_win->output : nullptr;
+    if (!org)
+        org = display->primary;
+    int lx = wl_fixed_to_int(sx);
+    int ly = wl_fixed_to_int(sy);
+    int glx = lx + (org ? org->logical_x : 0);
+    int gly = ly + (org ? org->logical_y : 0);
+    // Look up the physical output the pointer is currently on (logical space)
+    struct output *cur = nullptr;
+    for (int i = 0; i < display->num_outputs; i++) {
+        struct output *out = &display->outputs[i];
+        if (!out->done || out->removed || !out->logical_width)
+            continue;
+        if (glx >= out->logical_x &&
+            glx < out->logical_x + out->logical_width &&
+            gly >= out->logical_y &&
+            gly < out->logical_y + out->logical_height) {
+            cur = out;
+            break;
+        }
+    }
+    if (!cur)
+        cur = org;
+    double to_aosp_x = display->wl_to_aosp_scale_x;
+    double to_aosp_y = display->wl_to_aosp_scale_y;
+    if (cur && cur != display->primary && cur->logical_width > 0 &&
+        cur->logical_height > 0 && display->external_aosp_width > 0 &&
+        display->external_aosp_height > 0) {
+        to_aosp_x = (double)display->external_aosp_width / cur->logical_width;
+        to_aosp_y = (double)display->external_aosp_height / cur->logical_height;
+    }
+    x = int((glx - (cur ? cur->logical_x : 0)) * to_aosp_x);
+    y = int((gly - (cur ? cur->logical_y : 0)) * to_aosp_y);
     x += display->layers[display->pointer_surface].x;
     y += display->layers[display->pointer_surface].y;
+
+    // REL: within the same screen use the local delta (same unit as ABS); on a
+    // cross-screen frame the local delta is a fake displacement, so synthesize
+    // the amount just past the previous screen's edge (same as the x11 backend)
+    // to guarantee unconsumedDelta triggers Android's own topology switch.
+    // Motions between leave/enter in free-movement mode are not injected, but
+    // ptrOutput/ptrPrv are kept continuous, so the first motion after crossing
+    // also goes through here.
+    int relx = 0, rely = 0;
+    const bool crossed = (display->ptrOutput != cur);
+    if (!crossed && display->ptrOutput) {
+        relx = x - display->ptrPrvX;
+        rely = y - display->ptrPrvY;
+    } else if (display->ptrOutput && cur) {
+        // The edge distance must be in the previous output's AOSP coordinate
+        // space, matching ptrPrvX (which was produced with that output's scale).
+        int prev_aosp_w = (display->ptrOutput == display->primary)
+                                  ? display->width
+                                  : display->external_aosp_width;
+        if (prev_aosp_w <= 0)
+            prev_aosp_w = display->ptrOutput->logical_width * display->scale;
+        if (cur->logical_x > display->ptrOutput->logical_x) {
+            relx = (prev_aosp_w - display->ptrPrvX) + 2;
+        } else {
+            relx = -(display->ptrPrvX + 2);
+        }
+        rely = 0;  // Cross-screen frame Y unit is ambiguous; let ABS in the same batch correct it
+    }
+    // Divergence fallback: when the physical screen and Android's focused
+    // screen disagree (the switch did not happen on the crossing frame), push
+    // hard in the same direction as the x11 backend; ABS is always the true
+    // local coordinate and lands the cursor after the switch via same/next
+    // batch ABS.
+    const bool android_on_primary = (property_get_int32("fde.last_display_id", 0) == 0);
+    const bool phys_on_primary = (cur == display->primary);
+    bool boost_cross_rel = false;
+    double boost_relx = 0;
+    if (display->ptrOutput && (phys_on_primary != android_on_primary)) {
+        boost_cross_rel = true;
+        boost_relx = phys_on_primary ? -4500 : 4000;
+    }
+    display->ptrOutput = cur;
+    // Simulated-touch routing follows the physical output under the pointer:
+    // click_as_touch down/move/up and wheel-to-touch all read this flag through
+    // touch_pipe_index to write to that screen's touch device (EventHub binds
+    // the two devices to display 0 and the external display respectively).
+    const bool on_external = (cur != display->primary);
+    if (on_external != display->touch_on_external) {
+        ALOGI("pointer route -> %s: orglx=%d orglw=%d curlx=%d curw=%d glx=%d gly=%d local=(%d,%d) scale=(%.3f,%.3f)",
+              on_external ? "external" : "primary",
+              org ? org->logical_x : -1, org ? org->logical_width : -1,
+              cur ? cur->logical_x : -1, cur ? cur->logical_width : -1,
+              glx, gly, x, y, to_aosp_x, to_aosp_y);
+    }
+    display->touch_on_external = on_external;
 
     if (display->isTouchDown) {
         display->ptrPrvX = x;
@@ -959,10 +1176,12 @@ pointer_handle_motion(void *data, struct wl_pointer *,
                 __FILE__, __LINE__, strerror(errno));
         }
 
+        if (boost_cross_rel)
+            relx += boost_relx;
         SIM_ADD_EVENT(EV_ABS, ABS_X, x);
         SIM_ADD_EVENT(EV_ABS, ABS_Y, y);
-        SIM_ADD_EVENT(EV_REL, REL_X, x - display->ptrPrvX);
-        SIM_ADD_EVENT(EV_REL, REL_Y, y - display->ptrPrvY);
+        SIM_ADD_EVENT(EV_REL, REL_X, relx);
+        SIM_ADD_EVENT(EV_REL, REL_Y, rely);
         SIM_ADD_EVENT(EV_SYN, SYN_REPORT, 0);
         display->ptrPrvX = x;
         display->ptrPrvY = y;
@@ -983,6 +1202,17 @@ handle_relative_motion(void *data, struct zwp_relative_pointer_v1*,
 {
     struct display *display = (struct display *)data;
     if(display->axis_simulation_two_finger_started){
+        return;
+    }
+    // Normally wl_pointer.motion (pointer_handle_motion, ABS+REL) already
+    // covers all movement, and the protocol sends relative_motion in parallel;
+    // injecting another REL here would double Android's relative motion stream:
+    // the cursor is pinned by ABS each frame so it is invisible, but windows
+    // dragged by REL delta would run at 2x speed. The x11 backend has only a
+    // single injection path, so align with it: inject raw REL from
+    // relative_motion only in pointer lock (capture) mode, when
+    // wl_pointer.motion stops and this raw delta is the only one available.
+    if(!display->pointer_locked){
         return;
     }
 
@@ -1607,6 +1837,15 @@ seat_handle_capabilities(void *data, struct wl_seat *seat, uint32_t wl_caps)
         d->input_fd[INPUT_TOUCH] = -1;
         mkfifo(INPUT_PIPE_NAME[INPUT_TOUCH], S_IRWXO | S_IRWXG | S_IRWXU);
         chown(INPUT_PIPE_NAME[INPUT_TOUCH], 1000, 1000);
+        // Simulated-touch device for the external display: EventHub binds
+        // wl_touch_external_events to the external display viewport (the x11
+        // version has one display per screen so it naturally has two devices;
+        // wayland uses a single display and must create both). Routing is
+        // updated dynamically by pointer_handle_motion according to the
+        // physical output under the pointer (touch_on_external).
+        d->input_fd[INPUT_TOUCH_EXTERNAL] = -1;
+        mkfifo(INPUT_PIPE_NAME[INPUT_TOUCH_EXTERNAL], S_IRWXO | S_IRWXG | S_IRWXU);
+        chown(INPUT_PIPE_NAME[INPUT_TOUCH_EXTERNAL], 1000, 1000);
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && d->pointer) {
         remove(INPUT_PIPE_NAME[INPUT_POINTER]);
         wl_pointer_destroy(d->pointer);
@@ -1787,6 +2026,16 @@ output_handle_done(void *data, struct wl_output *)
     struct output *out = (struct output *)data;
     out->done = 1;
     output_geometry_changed(out);
+    // Same as xdg_output_done: re-select primary (in environments without
+    // xdg_output_manager this is the only trigger) + give the support state a
+    // chance to flip once the output configuration completes.
+    if (out->display) {
+        if (!out->display->primary)
+            find_primary(out->display);
+        if (out->display->on_external_display_changed)
+            out->display->on_external_display_changed(
+                    out->display->external_display_changed_userdata);
+    }
 }
 
 static void
@@ -2227,17 +2476,37 @@ registry_handle_global(void *data, struct wl_registry *registry,
     } else if (strcmp(interface, "wl_shm") == 0) {
 		d->shm = (struct wl_shm *)wl_registry_bind(registry, id,
                 &wl_shm_interface, 1);
-    } else if (strcmp(interface, "wl_output") == 0  && d->num_outputs < MAX_OUTPUTS) {
+    } else if (strcmp(interface, "wl_output") == 0) {
         ALOGE("wl_output version: %d",version);
-        struct output *out = &d->outputs[d->num_outputs++];
-        out->registry_id = id;
-        out->display = d;
-        out->wl_output = (struct wl_output*)wl_registry_bind(registry, id, &wl_output_interface, std::min(version, 3U));
-        wl_output_add_listener(out->wl_output, &output_listener, out);
+        // Fixed-slot scheme: prefer reusing slots dirtied by hotplug removal
+        // (stable pointers come at the cost of explicit reuse); only append if
+        // there is no dirty slot and the array is not full.
+        struct output *out = NULL;
+        for (int i = 0; i < d->num_outputs; i++) {
+            if (d->outputs[i].removed) {
+                out = &d->outputs[i];
+                break;
+            }
+        }
+        if (!out && d->num_outputs < MAX_OUTPUTS) {
+            out = &d->outputs[d->num_outputs++];
+        }
+        if (!out) {
+            ALOGE("too many wl_output globals, ignore id=%u", id);
+        } else {
+            out->removed = false;
+            out->done = 0;
+            out->display = d;
+            out->registry_id = id;
+            out->wl_output = (struct wl_output*)wl_registry_bind(registry, id, &wl_output_interface, std::min(version, 3U));
+            wl_output_add_listener(out->wl_output, &output_listener, out);
 
-        if (d->xdg_output_manager) {
-            out->xdg_output = zxdg_output_manager_v1_get_xdg_output(d->xdg_output_manager, out->wl_output);
-            zxdg_output_v1_add_listener(out->xdg_output, &xdg_output_listener, out);
+            if (d->xdg_output_manager) {
+                out->xdg_output = zxdg_output_manager_v1_get_xdg_output(d->xdg_output_manager, out->wl_output);
+                zxdg_output_v1_add_listener(out->xdg_output, &xdg_output_listener, out);
+            }
+            if (d->on_external_display_changed)
+                d->on_external_display_changed(d->external_display_changed_userdata);
         }
     } else if (strcmp(interface, "zxdg_output_manager_v1") == 0) {
         ALOGE("zxdg_output_manager_v1 version: %d", version);
@@ -2245,7 +2514,7 @@ registry_handle_global(void *data, struct wl_registry *registry,
 
         for (int i = 0; i < d->num_outputs; i++) {
             struct output *out = &d->outputs[i];
-            if (out->wl_output && !out->xdg_output) {
+            if (out->wl_output && !out->xdg_output && !out->removed) {
                 out->xdg_output = zxdg_output_manager_v1_get_xdg_output(d->xdg_output_manager, out->wl_output);
                 zxdg_output_v1_add_listener(out->xdg_output, &xdg_output_listener, out);
             }
@@ -2318,15 +2587,31 @@ registry_handle_global_remove(void *data, struct wl_registry *, uint32_t id)
                 out->wl_output = NULL;
             }*/
 
-            for (int j = i; j < d->num_outputs - 1; j++) {
-                d->outputs[j] = d->outputs[j + 1];
-            }
-            d->num_outputs--;
+            // Mark dirty instead of shifting: slots stay fixed so all pointers
+            // into outputs[] (d->primary, mSecondaryOutput, window->output)
+            // remain valid. The old shifting scheme left those pointers aiming
+            // at slots whose contents had been overwritten; the primary pointer
+            // comparison would then miss when the removed output preceded
+            // primary, making isExternalDisplaySupported misclassify the sole
+            // monitor as external and preventing auto-close. With dirty marking,
+            // iterators skip via removed/done and a new output reuses the slot.
+            out->removed = true;
+            out->done = 0;
+            // Invalidate the cached pointer-output: this slot will be reused by
+            // a new output, and keeping the old pointer would make synthesized
+            // cross-screen REL use overwritten geometry.
+            if (d->ptrOutput == out)
+                d->ptrOutput = NULL;
 
-            if (d->primary == out || d->primary == NULL) {
+            // Only re-select when primary itself is removed; other pointers
+            // (e.g. mSecondaryOutput) still point to their own valid slots.
+            if (d->primary == out) {
                 d->primary = NULL;
                 find_primary(d);
             }
+
+            if (d->on_external_display_changed)
+                d->on_external_display_changed(d->external_display_changed_userdata);
 
             return;
         }
@@ -2437,13 +2722,22 @@ create_display(const char *gralloc, int target)
         if (display->primary->description) ALOGW("  description: %s", display->primary->description);
     } else {
         ALOGE("Output not found for logical (0,0)");
-        if (display->num_outputs > 0) {
+        // With fixed slots, outputs[0] may be a slot dirtied by hotplug removal;
+        // pick the first live slot instead.
+        struct output *fallback = NULL;
+        for (int i = 0; i < display->num_outputs; i++) {
+            if (!display->outputs[i].removed && display->outputs[i].done) {
+                fallback = &display->outputs[i];
+                break;
+            }
+        }
+        if (fallback) {
             ALOGW("Use the first output as the fallback:");
-            ALOGW("  Current pixel resolution: %d × %d", display->outputs[0].pixel_width, display->outputs[0].pixel_height);
-            ALOGW("  Logical resolution: %d × %d", display->outputs[0].logical_width, display->outputs[0].logical_height);
-            ALOGW("  scaling factor: %d", display->outputs[0].scale);
-            display->full_width = display->outputs[0].pixel_width;
-            display->full_height = display->outputs[0].pixel_height;
+            ALOGW("  Current pixel resolution: %d × %d", fallback->pixel_width, fallback->pixel_height);
+            ALOGW("  Logical resolution: %d × %d", fallback->logical_width, fallback->logical_height);
+            ALOGW("  scaling factor: %d", fallback->scale);
+            display->full_width = fallback->pixel_width;
+            display->full_height = fallback->pixel_height;
         }
     }
 

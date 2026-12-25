@@ -30,8 +30,10 @@
 #include <wayland-client.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <poll.h>
 #include <string>
 #include <sstream>
+#include <set>
 #include <functional>
 
 #include <log/log.h>
@@ -95,7 +97,12 @@ class WaylandBackend : public Hwc2Backend {
     }
 
     // Hwc2Backend interface
-    std::vector<hwc2_config_t> getConfigs(Hwc2Display& /*display*/) override {
+    std::vector<hwc2_config_t> getConfigs(Hwc2Display& display) override {
+        if (!display.isPrimary()) {
+            // The external display exposes a single fixed configuration matching
+            // the secondary wl_output's physical resolution.
+            return {0};
+        }
         // The primary display supports multiple resolutions: config 0 is the
         // real one, the rest are deduplicated presets
         std::vector<hwc2_config_t> configs;
@@ -105,7 +112,11 @@ class WaylandBackend : public Hwc2Backend {
         return configs;
     }
 
-    Error getActiveConfig(Hwc2Display& /*display*/, hwc2_config_t* outConfig) override {
+    Error getActiveConfig(Hwc2Display& display, hwc2_config_t* outConfig) override {
+        if (!display.isPrimary()) {
+            *outConfig = 0;
+            return Error::None;
+        }
         *outConfig = mDisplay->active_config;
         return Error::None;
     }
@@ -115,10 +126,26 @@ class WaylandBackend : public Hwc2Backend {
                        int32_t* outValue) override;
     Error validate(Hwc2Display& display) override;
     Error present(Hwc2Display& display) override;
+    // Renders the external display (non-primary) onto the secondary-output window.
+    Error presentExternal(Hwc2Display& display);
     Hwc2DumpState getDumpState(Hwc2Display& display) override;
 
     // Creates the initial "Openfde" window matching the desktop file
     void createInitialWindow();
+
+    // External display (wayland secondary output) management, mirroring the
+    // x11 backend. The external display is a second wl_output on the same
+    // wl_display connection, presented through a dedicated fullscreen window.
+    void createExternalDisplays(Hwc2Device& device) override;
+    void destroyExternalDisplay(void* backendData) override;
+    bool isExternalDisplaySupported() override;
+
+    // Re-evaluate external-display support after an output hotplug and fire the
+    // kSupported/kUnsupported transition. Auto-closes the external display when
+    // it can no longer be hosted (secondary output removed).
+    static void onExternalDisplayChanged(void* userdata);
+    void updateSupported(bool supported);
+    void closeExternalIfUnsupported();
 
     // Backend threads: wayland dispatch, window service and egl worker
     int startThreads();
@@ -128,6 +155,10 @@ class WaylandBackend : public Hwc2Backend {
 
   private:
     void resizeWindows(int target_width, int target_height);
+    // Re-assert fullscreen and stretch window geometry / viewport to the
+    // output's current logical size after a mode change (x11's
+    // resizeX11Windows + x11_update_scale equivalent), for both displays.
+    void resizeWindowsForOutput(struct output* out);
 
     struct buffer* getWlBuffer(buffer_handle_t handle, const handle_ext& ext,
                                hwc_rect_t fallbackFrame);
@@ -149,6 +180,22 @@ class WaylandBackend : public Hwc2Backend {
     pthread_t mWaylandThread = 0;
     pthread_t mWindowServiceThread = 0;
     pthread_t mEglWorkerThread = 0;
+
+    // ---- External display (wayland secondary output) ----
+    // Last known support state, so kSupported/kUnsupported only fire on change.
+    bool mLastSupported = false;
+    // The non-primary output used as the external display (nullptr when none).
+    struct output* mSecondaryOutput = nullptr;
+    // Top-level window presented on the secondary output.
+    struct window* mSecondaryWindow = nullptr;
+    // Window map for the external display (mirrors mWindows for the primary).
+    std::map<std::string, struct window*> mSecondaryWindows;
+    // Gralloc handles imported into buffer_map while the external display was
+    // open. Used to release exactly those wayland buffers on close: the map is
+    // keyed by handle POINTER, and SurfaceFlinger recycles freed handle
+    // addresses, so stale entries would be hit by the next open's freshly
+    // allocated buffers (getWlBuffer returns orphaned wl_buffers -> flicker).
+    std::set<buffer_handle_t> mExternalBufferHandles;
 };
 
 static void setupViewportDestination(wp_viewport* viewport, hwc_rect_t frame,
@@ -231,28 +278,52 @@ bool WaylandBackend::updateCursorSurface(Hwc2Layer& layer) {
 }
 
 Error WaylandBackend::validate(Hwc2Display& display) {
-    if (display.geometryChanged() && mUseSubsurface) {
+    // Keep geo_changed scoped to the primary display: this flag is only for the
+    // primary's full buffer_map rebuild. Both displays share one struct display,
+    // so if the external display's geometry change also sets it, a present()
+    // rebuild of buffer_map could destroy a buffer still in use by the external
+    // display (in-use destroy).
+    if (display.isPrimary() && display.geometryChanged() && mUseSubsurface) {
         mDisplay->geo_changed = true;
     }
 
-    bool foundCursorLayer = false;
+    mDisplay->validate_seq++;
     for (auto* layer : display.getLayersByZ()) {
         if (isCursorLayer(layer->getName())) {
             // The cursor layer never goes through SurfaceFlinger GPU
             // compositing; it is presented on the wayland cursor surface.
+            // Record global arbitration state: any display seeing a cursor
+            // layer forbids hiding it.
+            mDisplay->cursor_found_round = mDisplay->validate_seq;
             display.requestCompositionChange(*layer, Composition::Device);
-            foundCursorLayer |= updateCursorSurface(*layer);
+            updateCursorSurface(*layer);
             continue;
         }
 
-        Composition desired = mUseSubsurface ? Composition::Device : Composition::Client;
-        if (display.colorTransformForced()) {
+        Composition desired;
+        if (display.isPrimary()) {
+            desired = mUseSubsurface ? Composition::Device : Composition::Client;
+            if (display.colorTransformForced()) {
+                desired = Composition::Client;
+            }
+        } else {
+            // The external display has only one render path, the "single-frame
+            // client target" (presentExternal takes SF's composed result
+            // directly); Device layers cannot be presented here. If SF still
+            // requests Device composition, those layers neither go into the
+            // client target nor have any way to be rendered. Force Client
+            // composition for all layers so SF GPU-composites a client target
+            // every frame and avoids a blank display.
             desired = Composition::Client;
         }
         display.requestCompositionChange(*layer, desired);
     }
 
-    if (!foundCursorLayer && mDisplay->mouse_icon_addr != -1) {
+    // Decide cursor visibility from the global arbitration state: hide only
+    // after >=2 consecutive validate calls (across both displays) saw no
+    // cursor layer, to avoid flicker from the two displays fighting.
+    if (mDisplay->mouse_icon_addr != -1 &&
+        mDisplay->validate_seq - mDisplay->cursor_found_round >= 2) {
         if (mDisplay->pointer) {
             wl_pointer_set_cursor(mDisplay->pointer, mDisplay->serial, NULL, 0, 0);
         }
@@ -519,6 +590,10 @@ static const struct wp_presentation_feedback_listener feedback_listener = {
 };
 
 Error WaylandBackend::present(Hwc2Display& display) {
+    // The external display is presented on the secondary wl_output window.
+    if (!display.isPrimary()) {
+        return presentExternal(display);
+    }
     char property[PROPERTY_VALUE_MAX];
 
     // The primary output's mode/scale changed at runtime: re-derive the
@@ -545,6 +620,11 @@ Error WaylandBackend::present(Hwc2Display& display) {
               mDisplay->surface_width, mDisplay->surface_height);
         std::scoped_lock lock(mDisplay->windowsMutex);
         resizeWindows(mDisplay->surface_width, mDisplay->surface_height);
+        // Re-assert fullscreen on the new output geometry (mirrors x11's
+        // resizeX11Windows: the compositor sends a new configure on a mode
+        // change, and the window geometry / viewport must be stretched to the
+        // new logical size or the surface stays at its old, smaller size).
+        resizeWindowsForOutput(p);
     }
 
     // Debounced: only after the surface size has been stable for 500ms.
@@ -1046,7 +1126,125 @@ Error WaylandBackend::present(Hwc2Display& display) {
     return Error::None;
 }
 
-Error WaylandBackend::setActiveConfig(Hwc2Display& /*display*/, hwc2_config_t config) {
+Error WaylandBackend::presentExternal(Hwc2Display& display) {
+    // The external display is shown as a single full-screen surface on the
+    // secondary wl_output (mSecondaryWindow). We mirror the primary "Openfde"
+    // single-window path but never touch mWindows / the primary output.
+    if (!mSecondaryWindow) {
+        return Error::None;
+    }
+
+    auto layers = display.getLayersByZ();
+    bool hasClientTarget = display.clientTarget() != nullptr;
+
+    int ext_w = mSecondaryOutput ? mSecondaryOutput->pixel_width : mDisplay->full_width;
+    int ext_h = mSecondaryOutput ? mSecondaryOutput->pixel_height : mDisplay->full_height;
+
+    buffer_handle_t handle = nullptr;
+    const handle_ext* ext = nullptr;
+    hwc_rect_t frame = {0, 0, ext_w, ext_h};
+    int acquireFence = -1;
+
+    if (hasClientTarget) {
+        // The client target is the fully composited external-display frame.
+        handle = display.clientTarget();
+        ext = &display.clientTargetExt();
+        acquireFence = display.takeClientTargetAcquireFence();
+    } else {
+        for (auto* layer : layers) {
+            if (layer->compositionType() == Composition::Device && layer->buffer()) {
+                handle = layer->buffer();
+                ext = &layer->getHandleExt();
+                frame = layer->displayFrame();
+                acquireFence = layer->takeAcquireFence();
+                break;
+            }
+        }
+    }
+    if (!handle) {
+        if (acquireFence != -1) {
+            close(acquireFence);
+        }
+        return Error::None;
+    }
+
+    struct buffer* buf = getWlBuffer(handle, *ext, frame);
+    if (!buf) {
+        ALOGE("presentExternal: failed to get wayland buffer");
+        if (acquireFence != -1) {
+            close(acquireFence);
+        }
+        return Error::None;
+    }
+    // Record handles imported while the external display is open so they can be
+    // released precisely on close (see destroyExternalDisplay).
+    mExternalBufferHandles.insert(handle);
+
+    // Attach directly to the secondary window's toplevel surface. We intentionally
+    // bypass getSurface() (which would re-fullscreen this window on the primary
+    // output) and the subsurface machinery to keep the external path isolated.
+    struct wl_surface* surface = mSecondaryWindow->surface;
+    int logical_w = (mSecondaryOutput && mSecondaryOutput->logical_width > 0)
+                            ? mSecondaryOutput->logical_width : ext_w;
+    int logical_h = (mSecondaryOutput && mSecondaryOutput->logical_height > 0)
+                            ? mSecondaryOutput->logical_height : ext_h;
+
+    // Mirror x11's x11_update_scale stretch: the AOSP external-display client
+    // target may be rendered at a different resolution than the wayland output
+    // (e.g. after the host changes the external output from 1600x900 to
+    // 1920x1080). Use a viewport to stretch the whole buffer onto the
+    // fullscreen window geometry so it always fills the external output.
+    // With subsurfaces enabled bg_surface is NULL and bg_viewport lives on
+    // window->surface; otherwise window->viewport is created there on demand.
+    struct wp_viewport* surf_viewport =
+            mSecondaryWindow->bg_surface ? mSecondaryWindow->viewport
+                                         : mSecondaryWindow->bg_viewport;
+    if (mDisplay->viewporter) {
+        if (!surf_viewport) {
+            surf_viewport = wp_viewporter_get_viewport(mDisplay->viewporter, surface);
+            if (mSecondaryWindow->bg_surface)
+                mSecondaryWindow->viewport = surf_viewport;
+            else
+                mSecondaryWindow->bg_viewport = surf_viewport;
+        }
+        int src_w = buf->width > 0 ? buf->width : ext_w;
+        int src_h = buf->height > 0 ? buf->height : ext_h;
+        wp_viewport_set_source(surf_viewport, wl_fixed_from_int(0),
+                               wl_fixed_from_int(0), wl_fixed_from_int(src_w),
+                               wl_fixed_from_int(src_h));
+        wp_viewport_set_destination(surf_viewport, logical_w, logical_h);
+        if (mSecondaryWindow->xdg_surface) {
+            xdg_surface_set_window_geometry(mSecondaryWindow->xdg_surface, 0, 0,
+                                            logical_w, logical_h);
+        }
+    } else if (mSecondaryOutput && mSecondaryOutput->scale > 1) {
+        // Without viewporter the output scale is integer.
+        wl_surface_set_buffer_scale(surface, mSecondaryOutput->scale);
+    }
+    wl_surface_attach(surface, buf->buffer, 0, 0);
+    if (wl_surface_get_version(surface) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION) {
+        wl_surface_damage_buffer(surface, 0, 0, buf->width, buf->height);
+    } else {
+        wl_surface_damage(surface, 0, 0, buf->width, buf->height);
+    }
+    wl_surface_commit(surface);
+    wl_display_flush(mDisplay->display);
+
+    if (acquireFence != -1) {
+        close(acquireFence);
+    }
+    return Error::None;
+}
+
+Error WaylandBackend::setActiveConfig(Hwc2Display& display, hwc2_config_t config) {
+    if (!display.isPrimary()) {
+        // External display has a single fixed config; nothing to resize.
+        if (config != 0) {
+            ALOGE("unsupported external active config %u", (unsigned)config);
+            return Error::BadConfig;
+        }
+        return Error::None;
+    }
     int target_width = 0;
     int target_height = 0;
     if (!screen_config_get_size(config, &target_width, &target_height)) {
@@ -1129,8 +1327,108 @@ void WaylandBackend::resizeWindows(int target_width, int target_height) {
     wl_display_flush(mDisplay->display);
 }
 
-Error WaylandBackend::getAttribute(Hwc2Display& /*display*/, hwc2_config_t config,
+void WaylandBackend::resizeWindowsForOutput(struct output* out) {
+    // Mirrors x11's resizeX11Windows + x11_update_scale: on a mode change the
+    // compositor reconfigures the output and sends a fresh fullscreen configure.
+    // The window geometry and (for the external window) viewport destination
+    // must be restretched to the output's new logical size, otherwise the
+    // surface keeps its old (smaller) size and no longer fills the display.
+    // Called with mDisplay->windowsMutex held (same as resizeWindows).
+    if (!out || out->pixel_width <= 0 || out->pixel_height <= 0) {
+        return;
+    }
+    int logical_w = out->logical_width > 0 ? out->logical_width : out->pixel_width;
+    int logical_h = out->logical_height > 0 ? out->logical_height : out->pixel_height;
+
+    std::vector<struct window*> targets;
+    bool is_external = false;
+    if (out == mDisplay->primary) {
+        for (auto& kv : mWindows) {
+            if (kv.second && kv.second->isActive)
+                targets.push_back(kv.second);
+        }
+    } else if (out == mSecondaryOutput && mSecondaryWindow) {
+        targets.push_back(mSecondaryWindow);
+        is_external = true;
+    }
+    if (targets.empty()) {
+        return;
+    }
+
+    for (auto* window : targets) {
+        if (window->xdg_surface) {
+            xdg_surface_set_window_geometry(window->xdg_surface, 0, 0,
+                                            logical_w, logical_h);
+        }
+        if (window->xdg_toplevel && out->wl_output) {
+            xdg_toplevel_set_fullscreen(window->xdg_toplevel, out->wl_output);
+        }
+        if (is_external) {
+            // Viewport bound to the toplevel surface: with subsurfaces enabled
+            // bg_surface is NULL so bg_viewport lives on window->surface;
+            // otherwise presentExternal creates window->viewport there.
+            struct wp_viewport* surf_viewport =
+                    window->bg_surface ? window->viewport : window->bg_viewport;
+            if (surf_viewport) {
+                wp_viewport_set_destination(surf_viewport, logical_w, logical_h);
+            }
+            if (window->bg_viewport && window->bg_viewport != surf_viewport) {
+                wp_viewport_set_destination(window->bg_viewport, logical_w, logical_h);
+            }
+        }
+        wl_surface_commit(window->surface);
+    }
+    wl_display_flush(mDisplay->display);
+    ALOGI("resizeWindowsForOutput: %s logical %dx%d pixel %dx%d windows=%zu",
+          is_external ? "external" : "primary",
+          logical_w, logical_h, out->pixel_width, out->pixel_height, targets.size());
+}
+
+Error WaylandBackend::getAttribute(Hwc2Display& display, hwc2_config_t config,
                                    Attribute attribute, int32_t* outValue) {
+    if (!display.isPrimary()) {
+        // External display: report the secondary wl_output's physical geometry
+        // instead of the primary's shared full_width/full_height.
+        if (config != 0 || !mSecondaryOutput) {
+            return Error::BadConfig;
+        }
+        int width = mSecondaryOutput->pixel_width;
+        int height = mSecondaryOutput->pixel_height;
+        int density = 160;
+        if (mSecondaryOutput->logical_width > 0) {
+            double scale = (double)mSecondaryOutput->pixel_width /
+                          mSecondaryOutput->logical_width;
+            density = (int)(160 * scale + 0.5);
+        }
+        switch (attribute) {
+            case Attribute::VsyncPeriod: {
+                int32_t period = 1000 * 1000 * 1000 / 60;
+                if (mDisplay->refresh > 1000 && mDisplay->refresh < 1000000)
+                    period = 1000 * 1000 * 1000 / (mDisplay->refresh / 1000);
+                *outValue = period;
+                return Error::None;
+            }
+            case Attribute::Width:
+                *outValue = width;
+                return Error::None;
+            case Attribute::Height:
+                *outValue = height;
+                return Error::None;
+            case Attribute::DpiX:
+            case Attribute::DpiY: {
+                char property[PROPERTY_VALUE_MAX];
+                if (property_get("ro.sf.lcd_density", property, nullptr) > 0)
+                    density = atoi(property);
+                *outValue = density * 1000;
+                return Error::None;
+            }
+            default:
+                ALOGE("unknown external display attribute %d",
+                      static_cast<int32_t>(attribute));
+                return Error::BadParameter;
+        }
+    }
+
     if (config >= (hwc2_config_t)gScreenConfigCount) {
         return Error::BadConfig;
     }
@@ -1223,8 +1521,32 @@ void* WaylandBackend::waylandThreadEntry(void* data) {
 
     setpriority(PRIO_PROCESS, 0, HAL_PRIORITY_URGENT_DISPLAY);
 
-    while (ret != -1)
-        ret = wl_display_dispatch(backend->mDisplay->display);
+    // Single-reader thread model: this thread exclusively reads the wayland fd
+    // (prepare_read/read_events). Other threads (create_window calibration
+    // wait / wl_wait_server_sync private queue) only do dispatch_pending +
+    // flush and never call the default wl_display_dispatch /
+    // wl_display_roundtrip (both would dispatch the same default queue
+    // concurrently from a non-dispatch thread, which libwayland forbids and
+    // causes occasional flicker when frequently opening/closing windows or the
+    // external display).
+    struct wl_display* wl = backend->mDisplay->display;
+    int wl_fd = wl_display_get_fd(wl);
+    while (ret != -1) {
+        // Dispatch already-read but unhandled events (dispatch_pending is
+        // thread-safe).
+        wl_display_dispatch_pending(wl);
+        wl_display_flush(wl);
+        if (wl_display_get_error(wl) != 0)
+            break;
+        if (wl_display_prepare_read(wl) != 0)
+            continue;   // Undispatched events remain; loop back to dispatch them first
+        struct pollfd fds = { wl_fd, POLLIN, 0 };
+        if (poll(&fds, 1, -1) <= 0) {
+            wl_display_cancel_read(wl);
+            continue;
+        }
+        ret = wl_display_read_events(wl);
+    }
 
     ALOGE("*** %s: Wayland client was disconnected: %s", __PRETTY_FUNCTION__, strerror(ret));
 
@@ -1267,6 +1589,253 @@ void WaylandBackend::createInitialWindow() {
         property_set("openfde.open_windows", "1");
     } else {
         destroy_window(first_window);
+    }
+
+    // Install the output-hotplug hook so support-state transitions and
+    // auto-close work for the external display.
+    mDisplay->on_external_display_changed = &WaylandBackend::onExternalDisplayChanged;
+    mDisplay->external_display_changed_userdata = this;
+    // Publish the initial support state (matching x11's initExternalSupport) so
+    // the framework does not treat the external display as unsupported until
+    // the first hotplug. By now create_display has finished primary selection
+    // and the outputs' done events, and mDevice was set by hwc_open's
+    // setDevice.
+    onExternalDisplayChanged(this);
+}
+
+bool WaylandBackend::isExternalDisplaySupported() {
+    if (!mDisplay) {
+        return false;
+    }
+    // The external display is any non-primary wl_output (a second, extended
+    // monitor). Mirrors x11's ">=2 outputs in extended mode" check.
+    // Judge by "number of configured live outputs >= 2" instead of the old
+    // out != primary pointer comparison: during hotplug primary may be NULL
+    // (not yet re-selected in a done event), in which case that comparison
+    // would misclassify the sole monitor as an external display. The live count
+    // only increases after a done event, and find_primary guarantees primary is
+    // re-selected first.
+    int live_outputs = 0;
+    for (int i = 0; i < mDisplay->num_outputs; i++) {
+        struct output* out = &mDisplay->outputs[i];
+        if (out->done && !out->removed) {
+            live_outputs++;
+        }
+    }
+    return live_outputs >= 2;
+}
+
+void WaylandBackend::updateSupported(bool supported) {
+    if (supported == mLastSupported) {
+        return;
+    }
+    mLastSupported = supported;
+    if (mDevice) {
+        mDevice->notifyExternalDisplayEvent(static_cast<int32_t>(
+            supported ? Hwc2Device::ExternalDisplayEvent::kExternalDisplaySupported
+                      : Hwc2Device::ExternalDisplayEvent::kExternalDisplayUnsupported));
+    }
+}
+
+void WaylandBackend::createExternalDisplays(Hwc2Device& device) {
+    mDevice = &device;
+    // Capture the current support state without firing a transition.
+    mLastSupported = isExternalDisplaySupported();
+
+    // Pick the first non-primary output as the external display.
+    // primary must be established: during hotplug primary may be NULL (waiting
+    // for a done event to re-select it), in which case out != primary is true
+    // for every output and the external display would wrongly land on the
+    // primary output. Refuse to create the external display without a primary.
+    mSecondaryOutput = nullptr;
+    if (!mDisplay->primary) {
+        ALOGE("wayland external display: primary output not established yet, refuse to create");
+        return;
+    }
+    for (int i = 0; i < mDisplay->num_outputs; i++) {
+        struct output* out = &mDisplay->outputs[i];
+        if (out->done && !out->removed && out != mDisplay->primary) {
+            mSecondaryOutput = out;
+            break;
+        }
+    }
+    if (!mSecondaryOutput) {
+        ALOGE("wayland external display: no secondary output available");
+        return;
+    }
+
+    // Create a dedicated fullscreen window on the secondary output.
+    // map_with_empty_input=true: map with an empty input region so the window
+    // does not first land on the primary output and trigger pointer_enter,
+    // which would leave pointer_surface stuck on the secondary surface.
+    mSecondaryWindow = create_window(mDisplay, mUseSubsurface, "Openfde", "0",
+                                     {0, 0, 0, 255}, true);
+    if (!mSecondaryWindow) {
+        ALOGE("wayland external display: failed to create secondary window");
+        mSecondaryOutput = nullptr;
+        return;
+    }
+    // Force it onto the secondary output instead of the primary one.
+    if (mSecondaryWindow->xdg_toplevel && mSecondaryOutput->wl_output) {
+        xdg_toplevel_set_fullscreen(mSecondaryWindow->xdg_toplevel,
+                                    mSecondaryOutput->wl_output);
+    }
+    // Restore the input region (empty during mapping, see create_window); only
+    // then will pointer_enter fire when the pointer moves onto the external
+    // display.
+    {
+        struct wl_region *full = wl_compositor_create_region(mDisplay->compositor);
+        wl_region_add(full, 0, 0, 0x7ffffff0, 0x7ffffff0);
+        wl_surface_set_input_region(mSecondaryWindow->surface, full);
+        wl_region_destroy(full);
+        wl_surface_commit(mSecondaryWindow->surface);
+    }
+    // Sync the window's owning output: pointer_handle_motion uses it to
+    // reconstruct global coordinates.
+    mSecondaryWindow->output = mSecondaryOutput;
+    // Capture the Android external display config resolution (queried once at
+    // hotplug from getAttribute -> mSecondaryOutput->pixel_width/height). The
+    // host may later change the wayland output mode, which changes the surface
+    // logical size but not Android's config, so input coordinates on the
+    // external surface must be scaled against this frozen resolution.
+    mDisplay->external_aosp_width = mSecondaryOutput->pixel_width;
+    mDisplay->external_aosp_height = mSecondaryOutput->pixel_height;
+    mSecondaryWindows["Openfde"] = mSecondaryWindow;
+    {
+        std::scoped_lock lock(mDisplay->windowsMutex);
+        mDisplay->windows[mSecondaryWindow->surface] = mSecondaryWindow;
+    }
+
+    // Wait until the compositor has processed the set_fullscreen / input-region
+    // restore commits before announcing the display, so the window is already
+    // pinned to the target output when SF starts composing.
+    wl_wait_server_sync(mDisplay, 100);
+
+    // Announce the external display to the client. Hwc2Device::openExternalDisplay
+    // fires the kExternalDisplayOpened event after this returns.
+    device.createExternalDisplay(mSecondaryWindow);
+
+    ALOGI("wayland external display created on output (%dx%d @ %d,%d)",
+          mSecondaryOutput->pixel_width, mSecondaryOutput->pixel_height,
+          mSecondaryOutput->logical_x, mSecondaryOutput->logical_y);
+}
+
+void WaylandBackend::destroyExternalDisplay(void* backendData) {
+    // Release all wl_buffers imported while the external display was composing.
+    // buffer_map is keyed by gralloc handle pointer; if not cleaned up on close,
+    // addresses freed and recycled by SF will hit stale wl_buffers on the next
+    // open (getWlBuffer takes the dmabuf reuse path and returns an orphaned
+    // buffer), causing the external display to keep rendering old frames
+    // (black/flickering). Clean up only handles imported by the external display.
+    {
+        std::scoped_lock lock(mDisplay->windowsMutex);
+        for (auto handle : mExternalBufferHandles) {
+            auto it = mDisplay->buffer_map.find(handle);
+            if (it != mDisplay->buffer_map.end()) {
+                if (it->second) {
+                    destroy_buffer(it->second);
+                }
+                mDisplay->buffer_map.erase(it);
+            }
+        }
+        mExternalBufferHandles.clear();
+    }
+    if (mSecondaryWindow) {
+        std::scoped_lock lock(mDisplay->windowsMutex);
+        mDisplay->windows.erase(mSecondaryWindow->surface);
+        destroy_window(mSecondaryWindow);
+        mSecondaryWindow = nullptr;
+    }
+    mSecondaryWindows.clear();
+    mSecondaryOutput = nullptr;
+    mDisplay->external_aosp_width = 0;
+    mDisplay->external_aosp_height = 0;
+    // Support state is intentionally left unchanged here; it is updated by
+    // updateSupported() when the secondary output is added/removed (hotplug).
+}
+
+void WaylandBackend::onExternalDisplayChanged(void* userdata) {
+    auto* self = static_cast<WaylandBackend*>(userdata);
+    // Re-pick a valid secondary output from the current state; if none is
+    // valid, leave it null and let closeExternalIfUnsupported below finish up.
+    // Never pick while primary is NULL (hotplug window, not yet re-selected in
+    // a done event), otherwise the primary output itself would be taken as the
+    // secondary.
+    self->mSecondaryOutput = nullptr;
+    if (self->mDisplay->primary) {
+        for (int i = 0; i < self->mDisplay->num_outputs; i++) {
+            struct output* out = &self->mDisplay->outputs[i];
+            if (out->done && !out->removed && out != self->mDisplay->primary) {
+                self->mSecondaryOutput = out;
+                break;
+            }
+        }
+    }
+
+    // Re-sync all window->output: slots are reused in bind order, so after
+    // unplugging both and replugging in a different order the
+    // "logical display ? slot" mapping changes (primary may reuse the former
+    // secondary slot), while window->output still holds the slot from creation
+    // time. Re-pointing all of them by this rule is idempotent and side-effect
+    // free.
+    for (auto& entry : self->mWindows) {
+        if (entry.second)
+            entry.second->output = self->mDisplay->primary;
+    }
+    if (self->mSecondaryWindow)
+        self->mSecondaryWindow->output = self->mSecondaryOutput;
+
+    // Re-pin the external window to the current secondary wl_output.
+    // Changing the secondary display's resolution in the host settings makes
+    // the compositor reconfigure that output (some compositors also destroy and
+    // recreate the wl_output proxy on a mode change, or drop the toplevel's
+    // fullscreen output association). The external window then loses its
+    // fullscreen binding, falls back to the default (primary) output and
+    // overlaps the primary window. Re-asserting set_fullscreen with the current
+    // wl_output keeps the external window pinned to the secondary output.
+    if (self->mSecondaryWindow && self->mSecondaryOutput &&
+        self->mSecondaryWindow->xdg_toplevel &&
+        self->mSecondaryOutput->wl_output) {
+        xdg_toplevel_set_fullscreen(self->mSecondaryWindow->xdg_toplevel,
+                                    self->mSecondaryOutput->wl_output);
+        // Restore the input region (it may have been reset by the reconfigure)
+        // and commit so the compositor applies the new fullscreen state.
+        struct wl_region* full =
+                wl_compositor_create_region(self->mDisplay->compositor);
+        wl_region_add(full, 0, 0, 0x7ffffff0, 0x7ffffff0);
+        wl_surface_set_input_region(self->mSecondaryWindow->surface, full);
+        wl_region_destroy(full);
+        wl_surface_commit(self->mSecondaryWindow->surface);
+        wl_display_flush(self->mDisplay->display);
+        ALOGI("wayland external display: re-pinned window to output (%dx%d @ %d,%d)",
+              self->mSecondaryOutput->pixel_width,
+              self->mSecondaryOutput->pixel_height,
+              self->mSecondaryOutput->logical_x,
+              self->mSecondaryOutput->logical_y);
+    }
+
+    // Restretch window geometry / viewport to the outputs' current logical size
+    // (x11's resizeX11Windows + x11_update_scale equivalent). A host mode
+    // change sends done events that land here; without this the surfaces keep
+    // their old size and shrink relative to the new output resolution.
+    {
+        std::scoped_lock lock(self->mDisplay->windowsMutex);
+        self->resizeWindowsForOutput(self->mDisplay->primary);
+        self->resizeWindowsForOutput(self->mSecondaryOutput);
+    }
+
+    // Re-evaluate support and fire kSupported/kUnsupported on change.
+    self->updateSupported(self->isExternalDisplaySupported());
+    if (!self->isExternalDisplaySupported()) {
+        self->closeExternalIfUnsupported();
+    }
+}
+
+void WaylandBackend::closeExternalIfUnsupported() {
+    if (mDevice) {
+        // closeExternalDisplay() is idempotent: it is a no-op when the external
+        // display is already closed, so calling it unconditionally is safe.
+        mDevice->closeExternalDisplay();
     }
 }
 
@@ -1327,7 +1896,8 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
     auto backend = std::make_unique<WaylandBackend>(wayland_display, use_subsurface,
                                                     multi_windows);
     // The device constructor also lets the backend create any extra display
-    // it supports; the wayland backend only has the primary one
+    // it supports; the wayland backend creates the external display on hotplug
+    // from a secondary wl_output.
     auto* dev = new Hwc2Device(std::move(backend), wayland_display);
     dev->common.module = const_cast<hw_module_t*>(module);
 

@@ -116,8 +116,16 @@ struct output {
     int32_t pixel_width;     // pixel width (physical pixel resolution) of the current mode.
     int32_t pixel_height;    // Pixel height (physical pixel resolution) of the current mode.
     int done;
+    // Hotplug removal flag: outputs[] slots are fixed and never shifted
+    // (shifting would dangle pointers to array elements such as d->primary,
+    // mSecondaryOutput and window->output). On removal only set removed and
+    // clear done; iterators skip it and a new output reuses the slot.
+    bool removed = false;
     int32_t refresh;
-    struct display *display;   // owner, used to report runtime mode changes
+    // Back-pointer to the owning display: wl_output/xdg_output listener data is
+    // the output itself, so re-selecting primary and firing the change callback
+    // on done need it to find the display.
+    struct display *display = nullptr;   // owner, used to report runtime mode changes
 };
 
 
@@ -143,6 +151,14 @@ struct display {
     struct zwp_pointer_constraints_v1 *pointer_constraints;
     struct zwp_relative_pointer_manager_v1 *relative_pointer_manager;
     struct zwp_relative_pointer_v1 *relative_pointer;
+    // Whether pointer lock (game capture) is active. Only in this mode does the
+    // host stop sending wl_pointer.motion and leave only raw deltas from
+    // zwp_relative_pointer. Normally relative_motion and wl_pointer.motion are
+    // delivered in parallel; injecting REL from both paths would give Android
+    // double relative motion. The cursor is pinned by ABS each frame so this is
+    // invisible, but windows dragged by REL delta would move at 2x speed and
+    // drift progressively away from the cursor.
+    bool pointer_locked = false;
     struct zwp_idle_inhibit_manager_v1 *idle_manager;
     struct wp_fractional_scale_manager_v1 *fractional_scale_manager;
     struct zwp_pointer_gestures_v1 *pointer_gestures;
@@ -159,6 +175,11 @@ struct display {
     int input_fd[INPUT_TOTAL];
     int ptrPrvX;
     int ptrPrvY;
+    // Physical output the pointer was on in the previous frame: used for
+    // cross-screen frame detection (synthesizing the REL overflow amount) and
+    // for the "physical screen vs Android focused screen" divergence check
+    // that triggers the boosted REL fallback.
+    struct output *ptrOutput = nullptr;
     double wheelAccumulatorX;
     double wheelAccumulatorY;
     bool wheelEvtIsDiscrete;
@@ -215,6 +236,14 @@ struct display {
     double aosp_to_wl_scale_y = 1.0;
     double wl_to_aosp_scale_x = 1.0;
     double wl_to_aosp_scale_y = 1.0;
+    // Android's external display config resolution, captured when the external
+    // display is created. Android does not re-query getAttribute when the host
+    // changes the wayland output mode, so input coordinates on the external
+    // surface (whose logical size follows the current output mode) must be
+    // scaled by external_aosp_width / output->logical_width rather than by the
+    // primary display's wl_to_aosp_scale_* (mirrors x11's per-display scale).
+    int32_t external_aosp_width = 0;
+    int32_t external_aosp_height = 0;
     int refresh;
     uint32_t *formats;
     int formats_count;
@@ -228,6 +257,15 @@ struct display {
     uint32_t serial;
     int64_t mouse_icon_addr;
     int additional_refresh_cursor_times;     //In order to get the final cursor shape
+    // Global cursor show/hide arbitration: the wl_pointer cursor is a single
+    // resource shared by all displays' validate() calls. One display having no
+    // cursor layer this frame must not hide the cursor, because another display
+    // may be holding the cursor layer and showing it every frame; otherwise the
+    // two fight and flicker. cursor_found_round records the validate sequence of
+    // the most recent "any display saw a cursor layer", so the cursor is hidden
+    // only after several (>=2) consecutive validate calls see none.
+    int64_t validate_seq = 0;
+    int64_t cursor_found_round = -1;
     bool ctrl_key_pressed;
     wl_fixed_t gesture_scale;
     bool axis_simulation_two_finger_started;
@@ -239,6 +277,12 @@ struct display {
     struct output outputs[MAX_OUTPUTS];
     int num_outputs;
     struct output *primary;
+
+    // Hook invoked when the set of wayland outputs changes (hotplug). The
+    // backend installs it to re-evaluate external-display support and to
+    // auto-close the Android external display when the secondary output goes.
+    void (*on_external_display_changed)(void*) = nullptr;
+    void *external_display_changed_userdata = nullptr;
 
     int   touch_x[MAX_TOUCHPOINTS];
     int   touch_y[MAX_TOUCHPOINTS];
@@ -278,6 +322,11 @@ struct buffer {
 struct window {
     struct display *display;
     struct wl_surface *surface;
+    // Output this window is fullscreen on (the source of the xdg_output logical
+    // desktop offset). pointer_handle_motion uses it to reconstruct global
+    // coordinates from surface-local ones, equivalent to root_x/root_y in the
+    // x11 backend (the wayland protocol has no global coordinates).
+    struct output *output = nullptr;
     struct wp_viewport *viewport;
     struct wl_shell_surface *shell_surface;
     struct xdg_surface *xdg_surface;
@@ -358,7 +407,17 @@ destroy_display(struct display *display);
 void
 destroy_window(struct window *window, bool keep = false);
 struct window *
-create_window(struct display *display, bool with_dummy, std::string appID, std::string taskID, hwc_color_t color);
+create_window(struct display *display, bool with_dummy, std::string appID, std::string taskID, hwc_color_t color,
+              bool map_with_empty_input = false);
+// Thread-safely wait until the compositor has processed all requests submitted
+// so far (a wl_display_sync round trip). The sync callback is attached to a
+// private event queue so it does not conflict with the wayland dispatch
+// thread's default queue; the done event is distributed by the dispatch
+// thread's read_events. Returns false on timeout (dispatch thread stuck or
+// compositor unresponsive); the caller should proceed but not assume the
+// placement has taken effect.
+bool
+wl_wait_server_sync(struct display *display, int timeout_ms);
 void
 choose_width_height(struct display* display, int32_t hint_width, int32_t hint_height);
 
