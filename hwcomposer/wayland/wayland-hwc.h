@@ -111,6 +111,10 @@ struct output {
     int32_t scale;
     char *name;
     char *description;
+    // EDID make/model from wl_output.geometry (stored alongside xdg_output's
+    // name/description so output identity can be inspected/logged centrally).
+    char *make;
+    char *model;
     int32_t phys_width_mm;   // Physical width (mm)
     int32_t phys_height_mm;  // Physical height (mm)
     int32_t pixel_width;     // pixel width (physical pixel resolution) of the current mode.
@@ -180,6 +184,10 @@ struct display {
     // for the "physical screen vs Android focused screen" divergence check
     // that triggers the boosted REL fallback.
     struct output *ptrOutput = nullptr;
+    // Remaining frames allowed to inject the strong cross-screen REL fallback
+    // (mirrors x11's g_cross_boost_frames: bounded to prevent a stale
+    // fde.last_display_id from pushing forever, and zeroed during drags).
+    int cross_boost_frames = 0;
     double wheelAccumulatorX;
     double wheelAccumulatorY;
     bool wheelEvtIsDiscrete;
@@ -283,6 +291,20 @@ struct display {
     // auto-close the Android external display when the secondary output goes.
     void (*on_external_display_changed)(void*) = nullptr;
     void *external_display_changed_userdata = nullptr;
+    // Backend hook: invoked after the external display's relative topology
+    // settles. position: 1=left, 2=right, 3=top, 4=bottom (same as x11).
+    void (*on_display_topology)(int32_t position, void* userdata) = nullptr;
+    void *display_topology_userdata = nullptr;
+    // Backend hook invoked whenever zxdg_output_v1 logical position/size
+    // changes. Some compositors send logical geometry updates without
+    // zxdg_output_v1.done / wl_output.done when the Ubuntu monitor arrangement
+    // changes, so topology must be re-evaluated from these events too.
+    void (*on_logical_geometry_changed)(void* userdata) = nullptr;
+    void *logical_geometry_changed_userdata = nullptr;
+    // Stable primary binding: the zxdg_output name of the output chosen as the
+    // Android primary display. Host "primary display" switches or logical-origin
+    // changes must not remap Android display 0 to another physical monitor.
+    std::string primary_output_name;
 
     int   touch_x[MAX_TOUCHPOINTS];
     int   touch_y[MAX_TOUCHPOINTS];
@@ -327,6 +349,15 @@ struct window {
     // coordinates from surface-local ones, equivalent to root_x/root_y in the
     // x11 backend (the wayland protocol has no global coordinates).
     struct output *output = nullptr;
+    // Set once create_window() has finished; configure events dispatched during
+    // creation must not trigger a fullscreen re-assert with a default output.
+    bool output_bound = false;
+    // Guards re-asserting set_fullscreen from xdg_toplevel.configure when the
+    // compositor refuses to honor the bound output (prevents a configure loop).
+    int fullscreen_reasserts = 0;
+    // True for the dedicated external-display toplevel (distinguishes its
+    // configure events from primary windows in diagnostics / re-pinning).
+    bool isExternal = false;
     struct wp_viewport *viewport;
     struct wl_shell_surface *shell_surface;
     struct xdg_surface *xdg_surface;
@@ -408,7 +439,7 @@ void
 destroy_window(struct window *window, bool keep = false);
 struct window *
 create_window(struct display *display, bool with_dummy, std::string appID, std::string taskID, hwc_color_t color,
-              bool map_with_empty_input = false);
+              bool map_with_empty_input = false, struct output *target_output = nullptr);
 // Thread-safely wait until the compositor has processed all requests submitted
 // so far (a wl_display_sync round trip). The sync callback is attached to a
 // private event queue so it does not conflict with the wayland dispatch

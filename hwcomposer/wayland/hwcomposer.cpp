@@ -35,6 +35,11 @@
 #include <sstream>
 #include <set>
 #include <functional>
+#include <algorithm>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
+#include <thread>
 
 #include <log/log.h>
 #include <cutils/properties.h>
@@ -87,6 +92,7 @@ class WaylandBackend : public Hwc2Backend {
         : mDisplay(display), mUseSubsurface(useSubsurface), mMultiWindows(multiWindows) {}
 
     ~WaylandBackend() override {
+        shutdownTopologyPublish();
         for (auto& pair : mDisplay->buffer_map) {
             if (pair.second) {
                 destroy_buffer(pair.second);
@@ -147,6 +153,22 @@ class WaylandBackend : public Hwc2Backend {
     void updateSupported(bool supported);
     void closeExternalIfUnsupported();
 
+    // Debounced external-position publisher (mirrors x11's topology publish
+    // thread): computes left/right/top/bottom from the outputs' logical geometry
+    // and delivers openfde.external_position + the framework hook from a private
+    // thread, never from the wayland dispatch thread.
+    void publishTopologyFromGeometry(bool repin = false);
+    void scheduleTopologyPublish(int32_t position, bool repin = false);
+    // Force the compositor to recompute the external toplevel's global position
+    // after the monitor layout settles (unmap + re-fullscreen on the target
+    // wl_output). Runs on the topology publish thread, never on the dispatch
+    // thread, so the sync wait cannot block output event delivery.
+    void repinSecondaryWindowForTopology();
+    void shutdownTopologyPublish();
+    static void* topologyPublishThreadEntry(void* data);
+    static void onDisplayTopology(int32_t position, void* userdata);
+    static void onLogicalGeometryChanged(void* userdata);
+
     // Backend threads: wayland dispatch, window service and egl worker
     int startThreads();
 
@@ -196,6 +218,17 @@ class WaylandBackend : public Hwc2Backend {
     // addresses, so stale entries would be hit by the next open's freshly
     // allocated buffers (getWlBuffer returns orphaned wl_buffers -> flicker).
     std::set<buffer_handle_t> mExternalBufferHandles;
+
+    // ---- Topology publish debounce state (private thread) ----
+    static constexpr int kTopologyDebounceMs = 180;
+    std::mutex mTopoMutex;
+    std::condition_variable mTopoCv;
+    bool mTopoPending = false;
+    bool mTopoRepin = false;
+    bool mTopoExit = false;
+    int32_t mTopoPosition = 0;
+    int64_t mTopoDueMs = 0;
+    std::thread mTopoThread;
 };
 
 static void setupViewportDestination(wp_viewport* viewport, hwc_rect_t frame,
@@ -1221,6 +1254,19 @@ Error WaylandBackend::presentExternal(Hwc2Display& display) {
         // Without viewporter the output scale is integer.
         wl_surface_set_buffer_scale(surface, mSecondaryOutput->scale);
     }
+    static int last_ext_logical_w = 0, last_ext_logical_h = 0;
+    static int last_ext_buf_w = 0, last_ext_buf_h = 0;
+    if (logical_w != last_ext_logical_w || logical_h != last_ext_logical_h ||
+        buf->width != last_ext_buf_w || buf->height != last_ext_buf_h) {
+        ALOGI("wayland ext present: output='%s' logical=%dx%d buf=%dx%d surface=%p",
+              (mSecondaryOutput && mSecondaryOutput->name)
+                      ? mSecondaryOutput->name : "<null>",
+              logical_w, logical_h, buf->width, buf->height, (void*)surface);
+        last_ext_logical_w = logical_w;
+        last_ext_logical_h = logical_h;
+        last_ext_buf_w = buf->width;
+        last_ext_buf_h = buf->height;
+    }
     wl_surface_attach(surface, buf->buffer, 0, 0);
     if (wl_surface_get_version(surface) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION) {
         wl_surface_damage_buffer(surface, 0, 0, buf->width, buf->height);
@@ -1356,11 +1402,16 @@ void WaylandBackend::resizeWindowsForOutput(struct output* out) {
     }
 
     for (auto* window : targets) {
+        // A fresh explicit re-pin resets the configure-handler retry budget.
+        window->fullscreen_reasserts = 0;
         if (window->xdg_surface) {
             xdg_surface_set_window_geometry(window->xdg_surface, 0, 0,
                                             logical_w, logical_h);
         }
         if (window->xdg_toplevel && out->wl_output) {
+            // Do not unset_fullscreen before re-asserting: a temporary
+            // unfullscreened toplevel can be placed on the primary output by
+            // the compositor, then re-raised there as a black block.
             xdg_toplevel_set_fullscreen(window->xdg_toplevel, out->wl_output);
         }
         if (is_external) {
@@ -1408,12 +1459,26 @@ Error WaylandBackend::getAttribute(Hwc2Display& display, hwc2_config_t config,
                 *outValue = period;
                 return Error::None;
             }
-            case Attribute::Width:
+            case Attribute::Width: {
+                char property[PROPERTY_VALUE_MAX];
+                if (property_get("persist.openfde.width_padding", property, nullptr) > 0)
+                    width -= atoi(property);
+                // PointerChoreographer uses this to detect the external display's
+                // right/left edge during cross-display motion (same as x11).
+                property_set("openfde.external_display_width",
+                             std::to_string(width).c_str());
                 *outValue = width;
                 return Error::None;
-            case Attribute::Height:
+            }
+            case Attribute::Height: {
+                char property[PROPERTY_VALUE_MAX];
+                if (property_get("persist.openfde.height_padding", property, nullptr) > 0)
+                    height -= atoi(property);
+                property_set("openfde.external_display_height",
+                             std::to_string(height).c_str());
                 *outValue = height;
                 return Error::None;
+            }
             case Attribute::DpiX:
             case Attribute::DpiY: {
                 char property[PROPERTY_VALUE_MAX];
@@ -1595,6 +1660,10 @@ void WaylandBackend::createInitialWindow() {
     // auto-close work for the external display.
     mDisplay->on_external_display_changed = &WaylandBackend::onExternalDisplayChanged;
     mDisplay->external_display_changed_userdata = this;
+    mDisplay->on_display_topology = &WaylandBackend::onDisplayTopology;
+    mDisplay->display_topology_userdata = this;
+    mDisplay->on_logical_geometry_changed = &WaylandBackend::onLogicalGeometryChanged;
+    mDisplay->logical_geometry_changed_userdata = this;
     // Publish the initial support state (matching x11's initExternalSupport) so
     // the framework does not treat the external display as unsupported until
     // the first hotplug. By now create_display has finished primary selection
@@ -1668,17 +1737,16 @@ void WaylandBackend::createExternalDisplays(Hwc2Device& device) {
     // map_with_empty_input=true: map with an empty input region so the window
     // does not first land on the primary output and trigger pointer_enter,
     // which would leave pointer_surface stuck on the secondary surface.
+    // Pass mSecondaryOutput as target_output: create_window sets the window's
+    // first fullscreen state directly on the secondary wl_output, never
+    // fullscreening it on the primary output first (which left the window
+    // positioned over the primary output on left/top layouts).
     mSecondaryWindow = create_window(mDisplay, mUseSubsurface, "Openfde", "0",
-                                     {0, 0, 0, 255}, true);
+                                     {0, 0, 0, 255}, true, mSecondaryOutput);
     if (!mSecondaryWindow) {
         ALOGE("wayland external display: failed to create secondary window");
         mSecondaryOutput = nullptr;
         return;
-    }
-    // Force it onto the secondary output instead of the primary one.
-    if (mSecondaryWindow->xdg_toplevel && mSecondaryOutput->wl_output) {
-        xdg_toplevel_set_fullscreen(mSecondaryWindow->xdg_toplevel,
-                                    mSecondaryOutput->wl_output);
     }
     // Restore the input region (empty during mapping, see create_window); only
     // then will pointer_enter fire when the pointer moves onto the external
@@ -1710,6 +1778,11 @@ void WaylandBackend::createExternalDisplays(Hwc2Device& device) {
     // restore commits before announcing the display, so the window is already
     // pinned to the target output when SF starts composing.
     wl_wait_server_sync(mDisplay, 100);
+
+    // Publish the topology from the settled geometry right when the external
+    // display opens, so the framework's first two-display layout matches the
+    // physical Wayland arrangement even if it changed after boot.
+    publishTopologyFromGeometry();
 
     // Announce the external display to the client. Hwc2Device::openExternalDisplay
     // fires the kExternalDisplayOpened event after this returns.
@@ -1807,7 +1880,8 @@ void WaylandBackend::onExternalDisplayChanged(void* userdata) {
         wl_region_destroy(full);
         wl_surface_commit(self->mSecondaryWindow->surface);
         wl_display_flush(self->mDisplay->display);
-        ALOGI("wayland external display: re-pinned window to output (%dx%d @ %d,%d)",
+        ALOGI("wayland external display: re-pinned window to output '%s' (%dx%d @ %d,%d)",
+              self->mSecondaryOutput->name ? self->mSecondaryOutput->name : "<null>",
               self->mSecondaryOutput->pixel_width,
               self->mSecondaryOutput->pixel_height,
               self->mSecondaryOutput->logical_x,
@@ -1829,6 +1903,219 @@ void WaylandBackend::onExternalDisplayChanged(void* userdata) {
     if (!self->isExternalDisplaySupported()) {
         self->closeExternalIfUnsupported();
     }
+
+    self->publishTopologyFromGeometry();
+}
+
+void WaylandBackend::publishTopologyFromGeometry(bool repin) {
+    // Publish the external display's relative topology (left/right/top/bottom)
+    // with debounce so Android's DisplayTopology matches the physical layout
+    // after a left/right/top/bottom arrangement change in Ubuntu settings.
+    // Compute from the settled logical geometry here on the dispatch thread
+    // (same overlap comparison as Android DisplayTopology.rearrange and x11):
+    // a larger x-overlap means stacked vertically (top/bottom).
+    if (!mDisplay || !mDisplay->primary) return;
+    struct output* primary = mDisplay->primary;
+    if (primary->logical_width <= 0 || primary->logical_height <= 0) return;
+    struct output* other = mSecondaryOutput;
+    if (!other || other == primary || other->removed || !other->done ||
+        other->logical_width <= 0 || other->logical_height <= 0) {
+        other = nullptr;
+        for (int i = 0; i < mDisplay->num_outputs; i++) {
+            struct output* out = &mDisplay->outputs[i];
+            if (out->done && !out->removed && out != primary &&
+                out->logical_width > 0 && out->logical_height > 0) {
+                other = out;
+                break;
+            }
+        }
+    }
+    if (!other || other == primary) return;
+    const int xOverlap = std::min(primary->logical_x + primary->logical_width,
+                                  other->logical_x + other->logical_width) -
+                         std::max(primary->logical_x, other->logical_x);
+    const int yOverlap = std::min(primary->logical_y + primary->logical_height,
+                                  other->logical_y + other->logical_height) -
+                         std::max(primary->logical_y, other->logical_y);
+    const int32_t position = (xOverlap > yOverlap)
+            ? ((other->logical_y < primary->logical_y) ? 3 /* top */ : 4 /* bottom */)
+            : ((other->logical_x < primary->logical_x) ? 1 /* left */ : 2 /* right */);
+    ALOGI("wayland topology geometry: primary '%s' [%d,%d %dx%d] other '%s' [%d,%d %dx%d] -> pos=%d",
+          primary->name ? primary->name : "<null>",
+          primary->logical_x, primary->logical_y, primary->logical_width, primary->logical_height,
+          other->name ? other->name : "<null>",
+          other->logical_x, other->logical_y, other->logical_width, other->logical_height,
+          position);
+    scheduleTopologyPublish(position, repin);
+}
+
+void WaylandBackend::onLogicalGeometryChanged(void* userdata) {
+    auto* self = static_cast<WaylandBackend*>(userdata);
+    if (self) {
+        // Logical geometry moved: after the debounce settles, also force a
+        // fresh map of the external window so the compositor cannot leave it
+        // at the old global position overlapping the primary output.
+        self->publishTopologyFromGeometry(true);
+    }
+}
+
+static int64_t wayland_monotonic_ms_now() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+void WaylandBackend::scheduleTopologyPublish(int32_t position, bool repin) {
+    std::lock_guard<std::mutex> lock(mTopoMutex);
+    if (mTopoExit) return;
+    mTopoPosition = position;
+    mTopoRepin = mTopoRepin || repin;
+    mTopoPending = true;
+    mTopoDueMs = wayland_monotonic_ms_now() + kTopologyDebounceMs;
+    mTopoCv.notify_one();
+}
+
+void WaylandBackend::shutdownTopologyPublish() {
+    {
+        std::lock_guard<std::mutex> lock(mTopoMutex);
+        mTopoExit = true;
+    }
+    mTopoCv.notify_all();
+    if (mTopoThread.joinable()) {
+        mTopoThread.join();
+    }
+}
+
+void WaylandBackend::onDisplayTopology(int32_t position, void* userdata) {
+    auto* self = static_cast<WaylandBackend*>(userdata);
+    if (self && self->mDevice) {
+        self->mDevice->notifyDisplayTopologyChanged(position);
+    }
+}
+
+void WaylandBackend::repinSecondaryWindowForTopology() {
+    if (!mDisplay || !mSecondaryWindow || !mSecondaryOutput ||
+        mSecondaryOutput->removed || !mSecondaryOutput->wl_output ||
+        !mSecondaryWindow->xdg_toplevel || !mSecondaryWindow->bg_buffer) {
+        return;
+    }
+    struct window* win = mSecondaryWindow;
+    struct output* out = mSecondaryOutput;
+    const int w = out->logical_width > 0 ? out->logical_width : out->pixel_width;
+    const int h = out->logical_height > 0 ? out->logical_height : out->pixel_height;
+    if (w <= 0 || h <= 0) return;
+
+    ALOGI("wayland external display: remap window on output '%s' (%dx%d @ %d,%d) after topology settle",
+          out->name ? out->name : "<null>", w, h, out->logical_x, out->logical_y);
+
+    // Unmap the toplevel first. On a right/bottom -> left/top swap the
+    // compositor may keep the fullscreen window at its old global coordinates,
+    // which after the layout change land on the primary output; clicking the
+    // external window then raises that black window over the primary window.
+    // Unmapping forces the compositor to discard the stale window position so
+    // the next map with an explicit fullscreen wl_output hint creates it on the
+    // correct monitor.
+    {
+        std::scoped_lock lock(mDisplay->windowsMutex);
+        win->output = out;
+        win->isExternal = true;
+        xdg_toplevel_unset_fullscreen(win->xdg_toplevel);
+        wl_surface_attach(win->surface, NULL, 0, 0);
+        wl_surface_commit(win->surface);
+        wl_display_flush(mDisplay->display);
+    }
+    wl_wait_server_sync(mDisplay, 100);
+
+    // Map again on the target output with a real buffer so the window is
+    // present even if SurfaceFlinger does not submit another frame right away.
+    {
+        std::scoped_lock lock(mDisplay->windowsMutex);
+        if (!mSecondaryWindow || mSecondaryWindow != win || !mSecondaryOutput ||
+            mSecondaryOutput->removed || mSecondaryOutput != out) {
+            return;
+        }
+        struct wl_region* full =
+                wl_compositor_create_region(mDisplay->compositor);
+        wl_region_add(full, 0, 0, 0x7ffffff0, 0x7ffffff0);
+        wl_surface_set_input_region(win->surface, full);
+        wl_region_destroy(full);
+        if (win->xdg_surface) {
+            xdg_surface_set_window_geometry(win->xdg_surface, 0, 0, w, h);
+        }
+        xdg_toplevel_set_fullscreen(win->xdg_toplevel, out->wl_output);
+        if (mDisplay->viewporter) {
+            struct wp_viewport* vp =
+                    win->bg_surface ? win->viewport : win->bg_viewport;
+            if (!vp) {
+                vp = wp_viewporter_get_viewport(mDisplay->viewporter, win->surface);
+                if (win->bg_surface)
+                    win->viewport = vp;
+                else
+                    win->bg_viewport = vp;
+            }
+            if (vp) {
+                wp_viewport_set_source(vp, wl_fixed_from_int(0),
+                                       wl_fixed_from_int(0),
+                                       wl_fixed_from_int(1),
+                                       wl_fixed_from_int(1));
+                wp_viewport_set_destination(vp, w, h);
+            }
+            if (win->bg_viewport && win->bg_viewport != vp) {
+                wp_viewport_set_destination(win->bg_viewport, w, h);
+            }
+            wl_surface_attach(win->surface, win->bg_buffer, 0, 0);
+            wl_surface_damage(win->surface, 0, 0, w, h);
+        }
+        wl_surface_commit(win->surface);
+        wl_display_flush(mDisplay->display);
+        win->fullscreen_reasserts = 0;
+    }
+}
+
+void* WaylandBackend::topologyPublishThreadEntry(void* data) {
+    auto* self = static_cast<WaylandBackend*>(data);
+    for (;;) {
+        int32_t position = 0;
+        bool repin = false;
+        {
+            std::unique_lock<std::mutex> lock(self->mTopoMutex);
+            while (!self->mTopoExit) {
+                if (!self->mTopoPending) {
+                    self->mTopoCv.wait(lock, [&] {
+                        return self->mTopoPending || self->mTopoExit;
+                    });
+                    continue;
+                }
+                const int64_t now = wayland_monotonic_ms_now();
+                if (now >= self->mTopoDueMs) {
+                    position = self->mTopoPosition;
+                    repin = self->mTopoRepin;
+                    self->mTopoRepin = false;
+                    self->mTopoPending = false;
+                    break;
+                }
+                self->mTopoCv.wait_for(
+                        lock, std::chrono::milliseconds(self->mTopoDueMs - now),
+                        [&] { return self->mTopoExit; });
+            }
+            if (self->mTopoExit) break;
+        }
+
+        const char* value = position == 1 ? "left" : position == 2 ? "right"
+                          : position == 3 ? "top" : "bottom";
+        property_set("openfde.external_position", value);
+        ALOGI("wayland topology publish: pos=%d (%s)", position, value);
+        // Always deliver the hook even if the value is unchanged: create_display
+        // time publishes may have missed the framework listener registration.
+        if (self->mDisplay->on_display_topology) {
+            self->mDisplay->on_display_topology(
+                    position, self->mDisplay->display_topology_userdata);
+        }
+        if (repin) {
+            self->repinSecondaryWindowForTopology();
+        }
+    }
+    return nullptr;
 }
 
 void WaylandBackend::closeExternalIfUnsupported() {
@@ -1840,6 +2127,7 @@ void WaylandBackend::closeExternalIfUnsupported() {
 }
 
 int WaylandBackend::startThreads() {
+    mTopoThread = std::thread(topologyPublishThreadEntry, this);
     int ret = pthread_create(&mWaylandThread, NULL, waylandThreadEntry, this);
     if (ret) {
         ALOGE("openfde_hw_composer could not start wayland_thread\n");

@@ -49,7 +49,9 @@ Return<bool> OpenfdeWindow::minimize(const hidl_string& packageName) {
     std::scoped_lock lock(mDisplay->windowsMutex);
     for (auto it = mDisplay->windows.begin(); it != mDisplay->windows.end(); it++) {
         struct window* window = it->second;
-        if (window && window->appID == packageName) {
+        // The dedicated external-display toplevel shares appID "Openfde" in
+        // single-window mode; it must never be minimized as an Android app.
+        if (window && !window->isExternal && window->appID == packageName) {
             xdg_toplevel_set_minimized(window->xdg_toplevel);
             return true;
         }
@@ -76,7 +78,10 @@ Return<void> OpenfdeWindow::setPointerCapture(const hidl_string& packageName, bo
     std::scoped_lock lock(mDisplay->windowsMutex);
     for (auto it = mDisplay->windows.begin(); it != mDisplay->windows.end(); it++) {
         struct window* window = it->second;
-        if (window && window->appID == windowName) {
+        // Never lock the pointer to the external display's fullscreen window:
+        // it shares appID "Openfde" with the primary window, and locking it
+        // would steal cross-display pointer motion / focus.
+        if (window && !window->isExternal && window->appID == windowName) {
             if (enabled && window->locked_pointer == nullptr) {
                 window->locked_pointer = zwp_pointer_constraints_v1_lock_pointer(
                         mDisplay->pointer_constraints,
@@ -130,7 +135,8 @@ Return<void> OpenfdeWindow::setIdleInhibit(const hidl_string& task, bool enabled
     std::scoped_lock lock(mDisplay->windowsMutex);
     for (auto it = mDisplay->windows.begin(); it != mDisplay->windows.end(); it++) {
         struct window* window = it->second;
-        if (window && window->isActive && (window->taskID == taskID || taskID == "*")) {
+        if (window && !window->isExternal && window->isActive &&
+            (window->taskID == taskID || taskID == "*")) {
             ALOGI("%sinhibiting sleep from %s#%s", enabled ? "" : "not ", window->appID.c_str(), window->taskID.c_str());
             if (enabled && window->idle_inhibitor == nullptr) {
                 window->idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(

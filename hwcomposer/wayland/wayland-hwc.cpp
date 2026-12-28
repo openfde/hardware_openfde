@@ -96,25 +96,116 @@ struct buffer;
 static void handle_pinch_update(void *data, struct zwp_pointer_gesture_pinch_v1 *gesture, uint32_t time, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t scale, wl_fixed_t rotation);
 static void handle_pinch_end(void *data, struct zwp_pointer_gesture_pinch_v1 *gesture, uint32_t serial, uint32_t time, int cancelled);
 
-void find_primary(struct display *d) {
-    d->primary = NULL;
+// Dump every output's collected identity info once per distinct state. Called
+// from find_primary (which always runs after the initial registry roundtrips and
+// on every output geometry change), so it does not depend on zxdg_output.done.
+static void dump_outputs(struct display *d) {
+    std::string sig;
+    char line[512];
     for (int i = 0; i < d->num_outputs; i++) {
         struct output *out = &d->outputs[i];
-        if (out->done && (out->logical_x == 0 && out->logical_y == 0)) {
-            d->primary = out;
-            ALOGW("find_primary success");
-            return;
-        }
+        snprintf(line, sizeof(line),
+                 "WAYLAND_OUTPUT_ID slot=%d id=%u done=%d removed=%d "
+                 "name='%s' description='%s' make='%s' model='%s' "
+                 "logical=[%d,%d %dx%d] pixel=%dx%d phys=%dx%dmm scale=%d",
+                 i, out->registry_id, out->done, out->removed ? 1 : 0,
+                 out->name ? out->name : "<null>",
+                 out->description ? out->description : "<null>",
+                 out->make ? out->make : "<null>",
+                 out->model ? out->model : "<null>",
+                 out->logical_x, out->logical_y, out->logical_width, out->logical_height,
+                 out->pixel_width, out->pixel_height,
+                 out->phys_width_mm, out->phys_height_mm, out->scale);
+        sig += line;
+        sig += '\n';
     }
-    if (d->num_outputs > 0) {
+    static std::string last_sig;
+    if (sig == last_sig) return;
+    last_sig = sig;
+    ALOGI("WAYLAND_OUTPUT_ID dump:\n%s", sig.c_str());
+}
+
+void find_primary(struct display *d) {
+    dump_outputs(d);
+    // Route 2: Android's primary display is pinned to one physical output by its
+    // zxdg_output name. Once bound, a host "primary display" switch or a logical
+    // desktop origin moving to another monitor must not remap Android display 0.
+    // Only re-bind if the bound output is actually removed.
+    if (!d->primary_output_name.empty()) {
         for (int i = 0; i < d->num_outputs; i++) {
             struct output *out = &d->outputs[i];
-            if (out->done && out->pixel_width != 0 && out->pixel_width != 0 && out->scale != 0) {
+            if (out->done && !out->removed && out->name &&
+                d->primary_output_name == out->name) {
                 d->primary = out;
-                ALOGW("find_primary use default %d", i);
                 return;
             }
         }
+        ALOGW("find_primary: bound output '%s' gone, re-binding",
+              d->primary_output_name.c_str());
+        d->primary_output_name.clear();
+    }
+
+    // First discovery on boot: bind Android display 0 to the top-left monitor
+    // of the logical desktop -- leftmost for a side-by-side (horizontal)
+    // layout, topmost for a stacked (vertical) layout. The compositor's logical
+    // origin (0,0) is not necessarily on the left/top monitor (Ubuntu may put
+    // the right monitor at (0,0)), so never rely on (0,0). Orientation uses the
+    // same xOverlap > yOverlap rule as topology publish / DisplayTopology.
+    struct output *live[MAX_OUTPUTS];
+    int n = 0;
+    bool all_ready = true;
+    for (int i = 0; i < d->num_outputs && n < MAX_OUTPUTS; i++) {
+        struct output *out = &d->outputs[i];
+        if (out->done && !out->removed && out->pixel_width > 0 && out->pixel_height > 0) {
+            live[n++] = out;
+            // wl_output.done fires before zxdg_output_v1 logical_position/size
+            // and name arrive. Selecting/pinning primary from incomplete logical
+            // geometry (all zeros) would bind the wrong (e.g. right) monitor.
+            // When xdg_output_manager is present, wait until every live output
+            // has its logical size and name; otherwise keep primary NULL so a
+            // later done event / create_display's final find_primary re-runs.
+            if (d->xdg_output_manager &&
+                (out->logical_width <= 0 || out->logical_height <= 0 ||
+                 !out->name || !out->name[0])) {
+                all_ready = false;
+            }
+        }
+    }
+    d->primary = NULL;
+    if (n > 0 && all_ready) {
+        bool vertical = false;
+        if (n >= 2) {
+            struct output *a = live[0], *b = live[1];
+            const int xOverlap = std::min(a->logical_x + a->logical_width,
+                                          b->logical_x + b->logical_width) -
+                                 std::max(a->logical_x, b->logical_x);
+            const int yOverlap = std::min(a->logical_y + a->logical_height,
+                                          b->logical_y + b->logical_height) -
+                                 std::max(a->logical_y, b->logical_y);
+            vertical = (xOverlap > yOverlap);
+        }
+        struct output *best = live[0];
+        for (int i = 1; i < n; i++) {
+            struct output *o = live[i];
+            const bool better = vertical
+                    ? (o->logical_y < best->logical_y ||
+                       (o->logical_y == best->logical_y && o->logical_x < best->logical_x))
+                    : (o->logical_x < best->logical_x ||
+                       (o->logical_x == best->logical_x && o->logical_y < best->logical_y));
+            if (better) best = o;
+        }
+        d->primary = best;
+        ALOGW("find_primary picked %s monitor at logical (%d,%d)",
+              vertical ? "top" : "left", best->logical_x, best->logical_y);
+    }
+    // Never latch the boot primary before create_display() has finished
+    // collecting all initial wl_output / zxdg_output events. wl_output.done
+    // arrives per-output; pinning on the first completed monitor (e.g. the
+    // right HDMI-1 before the left VGA-1) permanently locks the wrong monitor
+    // and makes the first external topology reversed.
+    if (d->output_ready && d->primary && d->primary->name && d->primary->name[0]) {
+        d->primary_output_name = d->primary->name;
+        ALOGW("find_primary bound to '%s'", d->primary_output_name.c_str());
     }
 }
 
@@ -133,20 +224,47 @@ static void output_geometry_changed(struct output *out) {
     d->target_request_ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
 }
 
+static void notify_logical_geometry_changed(struct output *out) {
+    if (!out->display) return;
+    // If an initial event was late, this re-runs find_primary once all
+    // outputs are ready; after pinning it is a no-op (name-bound).
+    find_primary(out->display);
+    // Ubuntu's monitor arrangement changes may only emit logical_position /
+    // logical_size (zxdg_output_v1.done never fired on the target compositor).
+    // Re-pin the external window and restretch the surfaces too: on a
+    // left/right swap the compositor drops the toplevel's fullscreen output
+    // association, and without re-asserting set_fullscreen the external
+    // window falls back onto the primary output and overlaps its window.
+    if (out->display->output_ready && out->display->on_external_display_changed) {
+        out->display->on_external_display_changed(
+                out->display->external_display_changed_userdata);
+    }
+    if (out->display->on_logical_geometry_changed) {
+        out->display->on_logical_geometry_changed(
+                out->display->logical_geometry_changed_userdata);
+    }
+}
+
 static void xdg_output_logical_position(void *data, struct zxdg_output_v1 *xdg_output,
                                         int32_t x, int32_t y) {
-    ALOGW("xdg_output_logical_position logical_x: %d, logical_y: %d", x, y);
     struct output *out = (struct output *)data;
+    if (out->logical_x == x && out->logical_y == y) return;
+    ALOGW("xdg_output_logical_position name='%s' logical_x: %d, logical_y: %d",
+          out->name ? out->name : "<null>", x, y);
     out->logical_x = x;
     out->logical_y = y;
+    notify_logical_geometry_changed(out);
 }
 
 static void xdg_output_logical_size(void *data, struct zxdg_output_v1 *xdg_output,
                                     int32_t width, int32_t height) {
-    ALOGW("xdg_output_logical_size logical_width: %d, logical_height: %d", width, height);
     struct output *out = (struct output *)data;
+    if (out->logical_width == width && out->logical_height == height) return;
+    ALOGW("xdg_output_logical_size name='%s' logical_width: %d, logical_height: %d",
+          out->name ? out->name : "<null>", width, height);
     out->logical_width = width;
     out->logical_height = height;
+    notify_logical_geometry_changed(out);
 }
 
 static void xdg_output_done(void *data, struct zxdg_output_v1 *xdg_output) {
@@ -173,10 +291,17 @@ static void xdg_output_done(void *data, struct zxdg_output_v1 *xdg_output) {
 
 static void xdg_output_name(void *data, struct zxdg_output_v1 *xdg_output,
                             const char *name) {
-    ALOGW("xdg_output_name");
     struct output *out = (struct output *)data;
-        if (name) out->name = strdup(name);
-
+    if (name) {
+        free(out->name);
+        out->name = strdup(name);
+    }
+    // Do NOT pin primary_output_name here. xdg_output_name can arrive while
+    // d->primary is still an early pick made before logical positions landed
+    // (wl_output.done fires first), which would lock the wrong monitor (e.g.
+    // the right one). find_primary pins the name only after selecting the
+    // correct top-left monitor from complete logical geometry.
+    notify_logical_geometry_changed(out);
 }
 
 static void xdg_output_description(void *data, struct zxdg_output_v1 *xdg_output,
@@ -498,20 +623,56 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
                               int32_t width, int32_t height,
                               struct wl_array *)
 {
-    ALOGW("xdg_toplevel_handle_configure: width: %d, height: %d",width, height);
-    /*struct window *window = (struct window *)data;
-    struct display *display = window->display;
-
+    struct window *window = (struct window *)data;
+    ALOGW("xdg_toplevel_handle_configure: width: %d, height: %d ext=%d output='%s' bound=%d surface=%p",
+          width, height,
+          (window && window->isExternal) ? 1 : 0,
+          (window && window->output && window->output->name)
+                  ? window->output->name : "<null>",
+          (window && window->output_bound) ? 1 : 0,
+          (window && window->surface) ? (void*)window->surface : nullptr);
     if (width == 0 || height == 0) {
-		// Compositor is deferring to us
-		return;
-	}
-
-    if (!display->surface_width || !display->surface_height) {
-        choose_width_height(display, width, height);
-        if (!display->isMaximized)
-            xdg_toplevel_unset_maximized(window->xdg_toplevel);
-    }*/
+        // Compositor is deferring to us.
+        return;
+    }
+    if (!window || !window->display || !window->output_bound ||
+        !window->output || !window->xdg_toplevel) {
+        return;
+    }
+    struct output *out = window->output;
+    if (out->logical_width <= 0 || out->logical_height <= 0) {
+        return;
+    }
+    // On a Wayland monitor arrangement change (e.g. left/right swap) the
+    // compositor may reconfigure a toplevel AFTER all output events have been
+    // dispatched, dropping its fullscreen output association and placing it on
+    // the default/primary output (configure reports the primary's size).
+    // Re-assert set_fullscreen with this window's bound wl_output right here,
+    // bounded so an uncooperative compositor cannot cause a configure loop.
+    if (width == out->logical_width && height == out->logical_height) {
+        window->fullscreen_reasserts = 0;
+        return;
+    }
+    if (window->fullscreen_reasserts >= 3 || !out->wl_output) {
+        return;
+    }
+    window->fullscreen_reasserts++;
+    ALOGI("xdg_toplevel_handle_configure: re-assert fullscreen on '%s' (%dx%d, got %dx%d, attempt=%d)",
+          out->name ? out->name : "<null>",
+          out->logical_width, out->logical_height, width, height,
+          window->fullscreen_reasserts);
+    // Unset first: if the compositor already considers this toplevel fullscreen
+    // (possibly on the wrong/default output) a bare set_fullscreen with the
+    // same hint can be treated as a no-op, leaving the black external window
+    // mapped on the primary output where a click raises it over the primary.
+    xdg_toplevel_unset_fullscreen(window->xdg_toplevel);
+    xdg_toplevel_set_fullscreen(window->xdg_toplevel, out->wl_output);
+    if (window->xdg_surface) {
+        xdg_surface_set_window_geometry(window->xdg_surface, 0, 0,
+                                        out->logical_width, out->logical_height);
+    }
+    wl_surface_commit(window->surface);
+    wl_display_flush(window->display->display);
 }
 
 // sim_send_key_event is declared in ../common/scroll_touch_sim.h
@@ -708,7 +869,7 @@ static const struct wp_fractional_scale_v1_listener fractional_scale_listener = 
 
 struct window *
 create_window(struct display *display, bool use_subsurfaces, std::string appID, std::string taskID, hwc_color_t color,
-              bool map_with_empty_input)
+              bool map_with_empty_input, struct output *target_output)
 {
     struct window *window = new struct window();
     if (!window)
@@ -720,6 +881,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
     window->appID = appID;
     window->taskID = taskID;
     window->isActive = true;
+    window->isExternal = (target_output != nullptr);
     window->bg_viewport = NULL;
     window->bg_buffer = NULL;
     window->bg_surface = NULL;
@@ -738,7 +900,11 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
         window->xdg_toplevel = xdg_surface_get_toplevel(window->xdg_surface);
         assert(window->xdg_toplevel);
         xdg_toplevel_add_listener(window->xdg_toplevel, &xdg_toplevel_listener, window);
-        if (display->isMaximized || !display->surface_height || !display->surface_width)
+        // A window bound to a specific output must never start maximized on
+        // the compositor's default output: changing fullscreen output afterwards
+        // can resize the toplevel without moving it off the primary output.
+        if (!target_output &&
+            (display->isMaximized || !display->surface_height || !display->surface_width))
             xdg_toplevel_set_maximized(window->xdg_toplevel);
         const hidl_string appID_hidl(appID);
         hidl_string appName_hidl(appID);
@@ -767,16 +933,22 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
             wl_region_destroy(empty);
         }
         if(!display->multi_windows){
-            if(display->primary){
-                xdg_toplevel_set_fullscreen(window->xdg_toplevel, display->primary->wl_output);
-            }else{
-                xdg_toplevel_set_fullscreen(window->xdg_toplevel, NULL);
+            struct wl_output *fullscreen_out = NULL;
+            if (target_output) {
+                fullscreen_out = target_output->wl_output;
+            } else if (display->primary) {
+                fullscreen_out = display->primary->wl_output;
             }
+            // The external window's FIRST fullscreen state must name its own
+            // wl_output. Fullscreening on primary and re-fullscreening later
+            // makes Mutter keep the window at the primary output's position
+            // (only changing its size), which shows up as a black block over
+            // the primary window when external is placed left/top.
+            xdg_toplevel_set_fullscreen(window->xdg_toplevel, fullscreen_out);
         }
-        // Record the window's owning output: defaults to primary; the secondary
-        // window is overwritten with mSecondaryOutput after creation (via
-        // WaylandBackend::onExternalDisplayChanged).
-        window->output = display->primary;
+        // Record the window's owning output: defaults to primary; an external
+        // window is bound to target_output from creation.
+        window->output = target_output ? target_output : display->primary;
 
         if (appID != "Openfde")
             appID = "openfde." + appID;
@@ -873,27 +1045,35 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
     wl_surface_attach(surface, window->bg_buffer, 0, 0);
     wl_surface_damage_buffer(surface, 0, 0, 1, 1);
 
+    int win_w = display->surface_width;
+    int win_h = display->surface_height;
+    if (target_output) {
+        if (target_output->logical_width > 0) win_w = target_output->logical_width;
+        if (target_output->logical_height > 0) win_h = target_output->logical_height;
+    }
+
     if (display->viewporter) {
         window->bg_viewport = wp_viewporter_get_viewport(display->viewporter, surface);
         wp_viewport_set_source(window->bg_viewport, wl_fixed_from_int(0), wl_fixed_from_int(0), wl_fixed_from_int(1), wl_fixed_from_int(1));
-        wp_viewport_set_destination(window->bg_viewport, display->surface_width, display->surface_height);
-        ALOGE("create_window bg_viewport width: %d, height: %d", display->surface_width, display->surface_height);
+        wp_viewport_set_destination(window->bg_viewport, win_w, win_h);
+        ALOGE("create_window bg_viewport width: %d, height: %d", win_w, win_h);
     }
 
     if (display->wm_base)
-        xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->surface_width, display->surface_height);
+        xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, win_w, win_h);
 
     struct wl_region *region = wl_compositor_create_region(display->compositor);
     if (color.a == 0) {
         wl_surface_set_input_region(surface, region);
     }
     if (color.a == 255) {
-        wl_region_add(region, 0, 0, display->surface_width, display->surface_height);
+        wl_region_add(region, 0, 0, win_w, win_h);
         wl_surface_set_opaque_region(surface, region);
     }
     wl_region_destroy(region);
 
     wl_surface_commit(surface);
+    window->output_bound = true;
 
     return window;
 }
@@ -1107,45 +1287,111 @@ pointer_handle_motion(void *data, struct wl_pointer *,
     x += display->layers[display->pointer_surface].x;
     y += display->layers[display->pointer_surface].y;
 
+    // Relative topology of the external display vs primary, published by the
+    // debounced topology publisher from the same logical geometry the Android
+    // framework used to rearrange its DisplayTopology. Horizontal layouts push
+    // REL_X; vertical (top/bottom) layouts push REL_Y, with the sign derived
+    // from external_positive (right/bottom == positive).
+    char pos_prop[PROPERTY_VALUE_MAX] = {0};
+    property_get("openfde.external_position", pos_prop, "right");
+    const bool vertical = (strcmp(pos_prop, "top") == 0 ||
+                           strcmp(pos_prop, "bottom") == 0);
+    const bool external_positive = (strcmp(pos_prop, "right") == 0 ||
+                                    strcmp(pos_prop, "bottom") == 0);
+
     // REL: within the same screen use the local delta (same unit as ABS); on a
     // cross-screen frame the local delta is a fake displacement, so synthesize
     // the amount just past the previous screen's edge (same as the x11 backend)
-    // to guarantee unconsumedDelta triggers Android's own topology switch.
-    // Motions between leave/enter in free-movement mode are not injected, but
-    // ptrOutput/ptrPrv are kept continuous, so the first motion after crossing
-    // also goes through here.
+    // to guarantee unconsumedDelta triggers Android's own topology switch along
+    // the correct axis. Motions between leave/enter in free-movement mode are
+    // not injected, but ptrOutput/ptrPrv are kept continuous, so the first
+    // motion after crossing also goes through here.
     int relx = 0, rely = 0;
     const bool crossed = (display->ptrOutput != cur);
+    if (crossed && display->ptrOutput) {
+        // Mirror x11's g_cross_boost_frames: allow a bounded number of strong
+        // pushes only when not dragging; large REL during a drag makes the
+        // PointerController jitter and leaves the dragged window on the old
+        // display.
+        display->cross_boost_frames =
+                (display->isMouseLeftDown || display->isTouchDown) ? 0 : 12;
+        ALOGI("wayland physical cross: -> %s pos=%s drag=%d boost=%d",
+              (cur == display->primary) ? "primary" : "external", pos_prop,
+              (display->isMouseLeftDown || display->isTouchDown) ? 1 : 0,
+              display->cross_boost_frames);
+    }
     if (!crossed && display->ptrOutput) {
         relx = x - display->ptrPrvX;
         rely = y - display->ptrPrvY;
     } else if (display->ptrOutput && cur) {
-        // The edge distance must be in the previous output's AOSP coordinate
-        // space, matching ptrPrvX (which was produced with that output's scale).
-        int prev_aosp_w = (display->ptrOutput == display->primary)
-                                  ? display->width
-                                  : display->external_aosp_width;
-        if (prev_aosp_w <= 0)
-            prev_aosp_w = display->ptrOutput->logical_width * display->scale;
-        if (cur->logical_x > display->ptrOutput->logical_x) {
-            relx = (prev_aosp_w - display->ptrPrvX) + 2;
+        // Edge distance must be in the previous output's AOSP coordinate space
+        // along the crossing axis, matching ptrPrvX/ptrPrvY (produced with that
+        // output's scale). At least 8 (same as x11's cross first frame) so the
+        // unconsumedDelta always crosses the edge threshold.
+        const int prev_aosp_w = (display->ptrOutput == display->primary)
+                                        ? display->width
+                                        : display->external_aosp_width;
+        const int prev_aosp_h = (display->ptrOutput == display->primary)
+                                        ? display->height
+                                        : display->external_aosp_height;
+        const int prev_aosp = vertical
+                ? (prev_aosp_h > 0 ? prev_aosp_h
+                                   : display->ptrOutput->logical_height * display->scale)
+                : (prev_aosp_w > 0 ? prev_aosp_w
+                                   : display->ptrOutput->logical_width * display->scale);
+        const int prev_prv = vertical ? display->ptrPrvY : display->ptrPrvX;
+        // entering_external: the physical pointer is moving onto the external
+        // display. move_positive is the sign of that cross in Android's
+        // topology coordinates (same rule as x11's on_motion_notify).
+        const bool entering_external = (cur != display->primary);
+        const bool move_positive = external_positive ? entering_external
+                                                     : !entering_external;
+        const int delta = move_positive ? std::max(8, (prev_aosp - prev_prv) + 2)
+                                        : -std::max(8, prev_prv + 2);
+        if (vertical) {
+            rely = delta;
+            relx = 0;
         } else {
-            relx = -(display->ptrPrvX + 2);
+            relx = delta;
+            rely = 0;
         }
-        rely = 0;  // Cross-screen frame Y unit is ambiguous; let ABS in the same batch correct it
+        ALOGI("wayland cross first frame: entering %s pos=%s axis=%s delta=%d",
+              entering_external ? "external" : "primary", pos_prop,
+              vertical ? "Y" : "X", delta);
     }
     // Divergence fallback: when the physical screen and Android's focused
     // screen disagree (the switch did not happen on the crossing frame), push
-    // hard in the same direction as the x11 backend; ABS is always the true
-    // local coordinate and lands the cursor after the switch via same/next
-    // batch ABS.
+    // hard along the topology axis in the same direction as the x11 backend;
+    // ABS is always the true local coordinate and lands the cursor after the
+    // switch via same/next batch ABS. Bounded by cross_boost_frames and
+    // disabled while dragging so a stale fde.last_display_id cannot push
+    // indefinitely or yank the dragged window back to the previous display.
     const bool android_on_primary = (property_get_int32("fde.last_display_id", 0) == 0);
     const bool phys_on_primary = (cur == display->primary);
-    bool boost_cross_rel = false;
-    double boost_relx = 0;
-    if (display->ptrOutput && (phys_on_primary != android_on_primary)) {
-        boost_cross_rel = true;
-        boost_relx = phys_on_primary ? -4500 : 4000;
+    const bool dragging = (display->isMouseLeftDown || display->isTouchDown);
+    if (display->ptrOutput && display->cross_boost_frames > 0 && !dragging &&
+        (phys_on_primary != android_on_primary)) {
+        const bool push_to_external = !phys_on_primary;
+        const bool push_positive = external_positive ? push_to_external
+                                                     : !push_to_external;
+        const int boost = push_positive ? 4500 : -4500;
+        if (vertical) rely += boost;
+        else relx += boost;
+        display->cross_boost_frames--;
+        ALOGI("wayland boost cross: phys=%s android=%s pos=%s axis=%s delta=%d frames=%d",
+              phys_on_primary ? "primary" : "external",
+              android_on_primary ? "primary" : "external",
+              pos_prop, vertical ? "Y" : "X", vertical ? rely : relx,
+              display->cross_boost_frames);
+    }
+    // During a left-button drag, cap per-frame relative motion so the dragged
+    // window follows the cursor without jumping to the target screen edge on
+    // the crossing frame (vertical layouts need the same cap on REL_Y).
+    if (dragging) {
+        int limit = property_get_int32("persist.openfde.drag_rel_limit", 128);
+        if (limit <= 0) limit = 128;
+        relx = std::max(-limit, std::min(limit, relx));
+        if (vertical) rely = std::max(-limit, std::min(limit, rely));
     }
     display->ptrOutput = cur;
     // Simulated-touch routing follows the physical output under the pointer:
@@ -1176,8 +1422,6 @@ pointer_handle_motion(void *data, struct wl_pointer *,
                 __FILE__, __LINE__, strerror(errno));
         }
 
-        if (boost_cross_rel)
-            relx += boost_relx;
         SIM_ADD_EVENT(EV_ABS, ABS_X, x);
         SIM_ADD_EVENT(EV_ABS, ABS_Y, y);
         SIM_ADD_EVENT(EV_REL, REL_X, relx);
@@ -1265,7 +1509,19 @@ pointer_handle_button(void *data, struct wl_pointer *,
     }
 
     // Left button convert to touch event, right button reserved mouse event
-    if(((button == BTN_LEFT && property_get_bool("fde.click_as_touch", false)) || display->isTouchDown) && !display->isMouseLeftDown) {
+    const bool click_as_touch = property_get_bool("fde.click_as_touch", false);
+    const bool use_touch = ((button == BTN_LEFT && click_as_touch) || display->isTouchDown)
+                           && !display->isMouseLeftDown;
+    if (button == BTN_LEFT && state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        char pos_prop[PROPERTY_VALUE_MAX] = {0};
+        property_get("openfde.external_position", pos_prop, "right");
+        ALOGI("wayland button: route=%s click_as_touch=%d touch_on_external=%d "
+              "last_display_id=%d pos=%s",
+              use_touch ? "touch" : "pointer", click_as_touch ? 1 : 0,
+              display->touch_on_external ? 1 : 0,
+              property_get_int32("fde.last_display_id", 0), pos_prop);
+    }
+    if (use_touch) {
         // convert pointer event to touch event
         if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
             sim_pointer_button_to_touch_down(display);
@@ -2016,6 +2272,14 @@ output_handle_geometry(void *data, struct wl_output *,
     struct output *out = (struct output *)data;
     out->phys_width_mm  = physical_width;
     out->phys_height_mm = physical_height;
+    if (make) {
+        free(out->make);
+        out->make = strdup(make);
+    }
+    if (model) {
+        free(out->model);
+        out->model = strdup(model);
+    }
 }
 
 static void
@@ -2602,6 +2866,7 @@ registry_handle_global_remove(void *data, struct wl_registry *, uint32_t id)
             // cross-screen REL use overwritten geometry.
             if (d->ptrOutput == out)
                 d->ptrOutput = NULL;
+            d->cross_boost_frames = 0;
 
             // Only re-select when primary itself is removed; other pointers
             // (e.g. mSecondaryOutput) still point to their own valid slots.
@@ -2691,6 +2956,11 @@ create_display(const char *gralloc, int target)
                  &registry_listener, display);
     wl_display_roundtrip(display->display);
     wl_display_roundtrip(display->display);
+    // Third roundtrip: guarantee every initial wl_output / zxdg_output event
+    // (logical position/size, name, description, done) has been dispatched
+    // before choosing and pinning the boot primary.
+    wl_display_roundtrip(display->display);
+    display->output_ready = true;
 
     find_primary(display);
     if(display->scale == 0){
@@ -2698,7 +2968,7 @@ create_display(const char *gralloc, int target)
     }
 
     if (display->primary) {
-        ALOGW("Detected primary screen (logical position 0,0):\n");
+        ALOGW("Detected primary screen (top-left monitor, bound by name):\n");
         ALOGW("  Current pixel resolution (physical pixels): %d × %d\n", display->primary->pixel_width, display->primary->pixel_height);
         display->full_width = display->primary->pixel_width;
         display->full_height = display->primary->pixel_height;
@@ -2721,7 +2991,7 @@ create_display(const char *gralloc, int target)
         if (display->primary->name)        ALOGW("  name: %s", display->primary->name);
         if (display->primary->description) ALOGW("  description: %s", display->primary->description);
     } else {
-        ALOGE("Output not found for logical (0,0)");
+        ALOGE("No live output found to bind as primary");
         // With fixed slots, outputs[0] may be a slot dirtied by hotplug removal;
         // pick the first live slot instead.
         struct output *fallback = NULL;
@@ -2769,7 +3039,6 @@ create_display(const char *gralloc, int target)
     display->gesture_scale = 160;
     sim_init_timer();
     sim_set_display(display);
-    display->output_ready = true;
     return display;
 }
 
