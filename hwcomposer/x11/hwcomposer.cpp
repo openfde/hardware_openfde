@@ -197,7 +197,6 @@ class X11Backend : public Hwc2Backend {
                           sp<android::GraphicBuffer> dst_gb);
     bool applyCursorImage(Hwc2Display& display, Hwc2Layer& layer) override;
     void hideCursorImage(Hwc2Display& display) override;
-    bool forceCursorUpdate() override;
     int64_t getCursorIconCache(Hwc2Display& display) override;
     void setCursorIconCache(Hwc2Display& display, int64_t addr) override;
     void eraseCursorLayerBuffer(struct display* disp, buffer_handle_t handle);
@@ -381,8 +380,18 @@ bool X11Backend::applyCursorImage(Hwc2Display& display, Hwc2Layer& layer) {
     struct display* disp = backend.disp;
     std::map<std::string, struct window*>& windows = *backend.windows;
 
-    if (mIsNvidia) {
+    // The cursor layer is not participating in SurfaceFlinger GPU compositing
+    int64_t mouse_icon_addr = property_get_int64("fde.mouse_icon_addr", 0);
+    if (disp->mouse_icon_addr != mouse_icon_addr || mIsNvidia) {
+        disp->mouse_icon_addr = mouse_icon_addr;
+        disp->additional_refresh_cursor_times = 0;
         eraseCursorLayerBuffer(disp, layer.buffer());
+    } else {
+        if (disp->additional_refresh_cursor_times > 60) {
+            return true;
+        } else {
+            eraseCursorLayerBuffer(disp, layer.buffer());
+        }
     }
 
     struct buffer *buf = getX11Buffer(disp, layer.buffer(), layer.getHandleExt(),
@@ -394,6 +403,7 @@ bool X11Backend::applyCursorImage(Hwc2Display& display, Hwc2Layer& layer) {
     int32_t icon_hotspot_x = property_get_int32("fde.mouse_icon_hotspot_x", 5);
     int32_t icon_hotspot_y = property_get_int32("fde.mouse_icon_hotspot_y", 5);
     setCustomCursor(disp, buf->xpicture, icon_hotspot_x, icon_hotspot_y, windows);
+    disp->additional_refresh_cursor_times++;
     return true;
 }
 
@@ -401,10 +411,6 @@ void X11Backend::hideCursorImage(Hwc2Display& display) {
     const BackendDisplay backend = resolve(display);
     setCustomCursor(backend.disp, 0, 0, 0, *backend.windows);
     ALOGI("x11 cursor hidden");
-}
-
-bool X11Backend::forceCursorUpdate() {
-    return mIsNvidia;
 }
 
 int64_t X11Backend::getCursorIconCache(Hwc2Display& display) {
