@@ -18,6 +18,7 @@
 
 #include <sys/epoll.h>
 #include <math.h>
+#include <stdio.h>
 #include <time.h>
 #include <cutils/properties.h>
 #include <hardware/gps.h>
@@ -44,6 +45,7 @@ typedef struct {
 } Token;
 
 #define  MAX_NMEA_TOKENS  64
+#define  SIMULATED_SV_COUNT  8
 
 typedef struct {
     int     count;
@@ -136,12 +138,39 @@ static double str2float(const char* p, const char* end)
     return strtod(temp, NULL);
 }
 
+// Convert a coordinate token to decimal degrees. Standard NMEA GGA uses
+// ddmm.mmmm (latitude) and dddmm.mmmm (longitude), which have 4/5 digits
+// before the decimal point. Older OpenFDE property values used plain decimal
+// degrees; keep accepting those so existing configurations still work.
+static double parse_coord(Token tok, bool is_latitude)
+{
+    double value = str2float(tok.p, tok.end);
+    int int_digits = 0;
+    bool seen_dot = false;
+
+    for (const char* p = tok.p; p < tok.end; ++p) {
+        if (*p == '.') {
+            seen_dot = true;
+        } else if (*p >= '0' && *p <= '9') {
+            if (!seen_dot) {
+                int_digits++;
+            }
+        } else {
+            break;
+        }
+    }
+
+    if ((is_latitude && int_digits >= 4) || (!is_latitude && int_digits >= 5)) {
+        double degrees = floor(value / 100.0);
+        double minutes = value - degrees * 100.0;
+        value = degrees + minutes / 60.0;
+    }
+    return value;
+}
+
 typedef struct {
     int     pos;
     int     overflow;
-    int     utc_year;
-    int     utc_mon;
-    int     utc_day;
     GpsLocation  fix;
     gps_location_callback  callback;
     char    in[1024];
@@ -153,38 +182,17 @@ static void nmea_reader_init(NmeaReader* r)
 
     r->pos      = 0;
     r->overflow = 0;
-    r->utc_year = -1;
-    r->utc_mon  = -1;
-    r->utc_day  = -1;
     r->callback = NULL;
     r->fix.size = sizeof(r->fix);
 }
 
 static int nmea_reader_update_time(NmeaReader* r)
 {
-    struct tm  tm;
-    time_t     fix_time;
-    if (r->utc_year < 0) {
-        // no date yet, get current one
-        time_t  now = time(NULL);
-        gmtime_r(&now, &tm);
-        r->utc_year = tm.tm_year + 1900;
-        r->utc_mon  = tm.tm_mon + 1;
-        r->utc_day  = tm.tm_mday;
-    }	
-	time_t utc_time = time(NULL);
-	struct tm *local_tm = localtime(&utc_time);
-
-    tm.tm_hour  = local_tm->tm_hour;
-    tm.tm_min   = local_tm->tm_min;
-    tm.tm_sec   = local_tm->tm_sec;
-    tm.tm_year  = r->utc_year - 1900;
-    tm.tm_mon   = r->utc_mon - 1;
-    tm.tm_mday  = r->utc_day;
-    tm.tm_isdst = -1;
-
-    fix_time = timegm(&tm);
-    r->fix.timestamp = (long long)fix_time * 1000;
+    // The simulated NMEA sentence carries a static position, so always stamp
+    // the fix with the current UTC time. Never mix localtime() with timegm():
+    // that shifts the timestamp by the local timezone offset (e.g. +8h in
+    // Asia/Shanghai), which makes location providers reject the fix as future.
+    r->fix.timestamp = (long long)time(NULL) * 1000;
     return 0;
 }
 
@@ -200,7 +208,7 @@ static int nmea_reader_update_latlong(NmeaReader* r, Token         latitude, cha
         D("latitude is too short: '%.*s'", (int)(tok.end-tok.p), tok.p);
         return -1;
     }
-    lat = str2float(tok.p, tok.end);
+    lat = parse_coord(tok, true);
     if (latitudeHemi == 'S') {
         lat = -lat;
     }
@@ -210,7 +218,7 @@ static int nmea_reader_update_latlong(NmeaReader* r, Token         latitude, cha
         D("longitude is too short: '%.*s'", (int)(tok.end-tok.p), tok.p);
         return -1;
     }
-    lon = str2float(tok.p, tok.end);
+    lon = parse_coord(tok, false);
     if (longitudeHemi == 'W') {
         lon = -lon;
 	}
@@ -300,12 +308,18 @@ static void nmea_reader_parse(NmeaReader* r)
     tok.p += 2;
     if (!memcmp(tok.p, "GGA", 3)) {
         // GPS fix
+        Token  tok_quality       = nmea_tokenizer_get(tzer,6);
         Token  tok_latitude      = nmea_tokenizer_get(tzer,2);
         Token  tok_latitudeHemi  = nmea_tokenizer_get(tzer,3);
         Token  tok_longitude     = nmea_tokenizer_get(tzer,4);
         Token  tok_longitudeHemi = nmea_tokenizer_get(tzer,5);
         Token  tok_altitude      = nmea_tokenizer_get(tzer,9);
         Token  tok_altitudeUnits = nmea_tokenizer_get(tzer,10);
+
+        if (tok_quality.p < tok_quality.end && tok_quality.p[0] == '0') {
+            D("GGA fix quality is invalid, ignored.");
+            return;
+        }
 
         nmea_reader_update_time(r);
         nmea_reader_update_latlong(r, tok_latitude,
@@ -376,13 +390,17 @@ static void nmea_reader_addc(NmeaReader* r, int c)
 
 	D("FUNC: %s, FILE: %s, LINE: %d, cc: %c, cd: %d, pos: %d\n", __FUNCTION__, __FILE__, __LINE__, (char)c,  c, r->pos);
 
-    r->in[r->pos] = (char)c;
-    r->pos       += 1;
-
-    if (c == 'M') {
+    if (c == '\r') {
+        return;
+    }
+    if (c == '\n') {
         nmea_reader_parse(r);
         r->pos = 0;
+        return;
     }
+
+    r->in[r->pos] = (char)c;
+    r->pos       += 1;
 }
 
 /* commands sent to the gps thread */
@@ -562,13 +580,32 @@ static void gps_state_thread(void*  arg)
     GnssSvStatus gnss_sv_status;
     memset(&gnss_sv_status, 0, sizeof(gnss_sv_status));
     gnss_sv_status.size = sizeof(gnss_sv_status);
-    gnss_sv_status.num_svs = 1;
-    gnss_sv_status.gnss_sv_list[0].size = sizeof(gnss_sv_status.gnss_sv_list[0]);
-    gnss_sv_status.gnss_sv_list[0].svid = 1;
-    gnss_sv_status.gnss_sv_list[0].c_n0_dbhz = 0.0;
-    gnss_sv_status.gnss_sv_list[0].elevation = 30.0;
-    gnss_sv_status.gnss_sv_list[0].azimuth = 30.0;
-    gnss_sv_status.gnss_sv_list[0].flags = GNSS_SV_FLAGS_USED_IN_FIX;
+    static const struct {
+        int     svid;
+        float   cn0;
+        float   elevation;
+        float   azimuth;
+    } simulated_sv[SIMULATED_SV_COUNT] = {
+        {  2, 42.0f, 64.0f,  45.0f },
+        {  5, 39.0f, 48.0f, 120.0f },
+        {  7, 37.0f, 35.0f, 210.0f },
+        {  9, 41.0f, 72.0f, 305.0f },
+        { 14, 34.0f, 25.0f,  80.0f },
+        { 18, 36.0f, 55.0f, 165.0f },
+        { 22, 33.0f, 18.0f, 250.0f },
+        { 30, 40.0f, 60.0f, 340.0f },
+    };
+    gnss_sv_status.num_svs = SIMULATED_SV_COUNT;
+    for (int i = 0; i < SIMULATED_SV_COUNT; i++) {
+        GnssSvInfo& sv = gnss_sv_status.gnss_sv_list[i];
+        sv.size = sizeof(sv);
+        sv.svid = simulated_sv[i].svid;
+        sv.constellation = GNSS_CONSTELLATION_GPS;
+        sv.c_n0_dbhz = simulated_sv[i].cn0;
+        sv.elevation = simulated_sv[i].elevation;
+        sv.azimuth = simulated_sv[i].azimuth;
+        sv.flags = GNSS_SV_FLAGS_USED_IN_FIX;
+    }
 
     nmea_reader_init(reader);
 
@@ -591,7 +628,7 @@ static void gps_state_thread(void*  arg)
 
         int timeout = -1;
         if (gps_status.status == GPS_STATUS_SESSION_BEGIN) {
-            timeout = 10 * 1000;
+            timeout = 1000;
         }
 
 		if (first_enter) {
@@ -619,13 +656,14 @@ static void gps_state_thread(void*  arg)
 
         D("gps thread received %d events", nevents);
 		if ((nevents == 0) && (gps_status.status == GPS_STATUS_SESSION_BEGIN)) {
-			int fd;
+			int fd = -1;
 			if (client(&fd)) {
 			    if (!WriteFully(fd, "send", sizeof("send"))) {
                     D("%s: WriteFully fail: %s", __FUNCTION__, strerror(errno));
                 }
-			} else {
-                Close(fd);
+			}
+			if (fd >= 0) {
+				Close(fd);
 			}
 		}
         for (ne = 0; ne < nevents; ne++) {
@@ -698,17 +736,117 @@ static void gps_state_thread(void*  arg)
     }
 }
 
+static const char kDefaultGnssNmea[] =
+    "$GPGGA,000000.00,2813.698240,N,11256.332920,E,1,8,0.9,58.0,M,-16.4,M,,*4F";
+static string g_last_nmea = kDefaultGnssNmea;
+
+static int parse_gnss_config(const char* nmea, double* lat, double* lon, double* alt)
+{
+    if (nmea == NULL || nmea[0] == '\0') {
+        return -1;
+    }
+
+    NmeaTokenizer tzer;
+    nmea_tokenizer_init(&tzer, nmea, nmea + strlen(nmea));
+
+    Token tok = nmea_tokenizer_get(&tzer, 0);
+    const char* id = tok.p;
+    if (id < tok.end && id[0] == '$') {
+        id++;
+    }
+    if (tok.end - id < 5 || memcmp(id + 2, "GGA", 3) != 0) {
+        return -1;
+    }
+
+    Token tok_lat = nmea_tokenizer_get(&tzer, 2);
+    Token tok_lat_hemi = nmea_tokenizer_get(&tzer, 3);
+    Token tok_lon = nmea_tokenizer_get(&tzer, 4);
+    Token tok_lon_hemi = nmea_tokenizer_get(&tzer, 5);
+    Token tok_alt = nmea_tokenizer_get(&tzer, 9);
+
+    if (tok_lat.p + 6 > tok_lat.end || tok_lon.p + 6 > tok_lon.end) {
+        return -1;
+    }
+
+    double la = parse_coord(tok_lat, true);
+    if (tok_lat_hemi.p < tok_lat_hemi.end && tok_lat_hemi.p[0] == 'S') {
+        la = -la;
+    }
+    double lo = parse_coord(tok_lon, false);
+    if (tok_lon_hemi.p < tok_lon_hemi.end && tok_lon_hemi.p[0] == 'W') {
+        lo = -lo;
+    }
+    double al = 58.0;
+    if (tok_alt.p < tok_alt.end) {
+        al = str2float(tok_alt.p, tok_alt.end);
+    }
+
+    *lat = la;
+    *lon = lo;
+    *alt = al;
+    return 0;
+}
+
+// Build a complete, standard $GPGGA sentence for the simulated fix. The UTC
+// time field and checksum are refreshed on every send so consumers never see a
+// stale time in the NMEA stream.
+static int format_nmea_gga(char* out, size_t out_len, double lat, double lon, double alt)
+{
+    time_t now = time(NULL);
+    struct tm utc;
+    gmtime_r(&now, &utc);
+
+    char ns = lat < 0 ? 'S' : 'N';
+    char ew = lon < 0 ? 'W' : 'E';
+    double abs_lat = fabs(lat);
+    double abs_lon = fabs(lon);
+    int lat_deg = (int)abs_lat;
+    double lat_min = (abs_lat - lat_deg) * 60.0;
+    int lon_deg = (int)abs_lon;
+    double lon_min = (abs_lon - lon_deg) * 60.0;
+
+    int len = snprintf(out, out_len,
+                       "$GPGGA,%02d%02d%02d.00,%02d%09.6f,%c,%03d%09.6f,%c,1,%d,0.9,%.1f,M,-16.4,M,,",
+                       utc.tm_hour, utc.tm_min, utc.tm_sec,
+                       lat_deg, lat_min, ns,
+                       lon_deg, lon_min, ew,
+                       SIMULATED_SV_COUNT, alt);
+    if (len < 0 || (size_t)len + 6 > out_len) {
+        return -1;
+    }
+
+    uint8_t checksum = 0;
+    for (const char* p = out + 1; p < out + len; p++) {
+        checksum ^= (uint8_t)*p;
+    }
+    snprintf(out + len, out_len - len, "*%02X\r\n", checksum);
+    return 0;
+}
+
 void send_last_data(int fd)
 {
     char buffer[128] = {0};
-	property_get("persist.fde.gnss", buffer, "$GPGGA,,28.228304,N,112.938882,E,,,,58,M");
-	D("strlen(buffer): %zu", strlen(buffer));
-	Writen(fd, (void *)buffer, strlen(buffer));
+    strncpy(buffer, g_last_nmea.c_str(), sizeof(buffer) - 1);
+    D("raw nmea: %s", buffer);
+
+    double lat = 28.228304;
+    double lon = 112.938882;
+    double alt = 58.0;
+    if (parse_gnss_config(buffer, &lat, &lon, &alt) != 0) {
+        parse_gnss_config(kDefaultGnssNmea, &lat, &lon, &alt);
+    }
+
+    char sentence[256];
+    if (format_nmea_gga(sentence, sizeof(sentence), lat, lon, alt) == 0) {
+        Writen(fd, (void*)sentence, strlen(sentence));
+    } else {
+        Writen(fd, (void*)buffer, strlen(buffer));
+    }
 }
 
 void * server(void * __unused arg)
 {
-	int client_hal_fd;
+	int client_hal_fd = -1;
 	int 				listenfd, connfd;
 	socklen_t			clilen;
 	struct sockaddr_un	cliaddr, servaddr;
@@ -738,18 +876,20 @@ void * server(void * __unused arg)
             }
 		}
 	    ssize_t		n;
-	    char		buf[4096];
-		if (((n = read(connfd, buf, 4096)) > 0) && (strncmp("H", buf, 1) == 0)) {
+	    char		buf[4096] = {0};
+		n = read(connfd, buf, sizeof(buf) - 1);
+		if ((n > 0) && (strncmp("H", buf, 1) == 0)) {
             client_hal_fd = connfd;
 			usleep(5000);
 		    send_last_data(client_hal_fd);
 		} else if ((n > 0) && (strncmp("send", buf, 4) == 0)) {
 			send_last_data(client_hal_fd);
-		} else if ((n > 0) && (strncmp("$GPGGA,,", buf, strlen("$GPGGA,,")) == 0)) {
+		} else if ((n > 0) && (strncmp("$GPGGA,", buf, strlen("$GPGGA,")) == 0)) {
 			D("get buf: %s\n", buf);
-			Writen(client_hal_fd, (void *)buf, strlen(buf));
-			property_set("persist.fde.gnss", buf);
-			
+			g_last_nmea.assign(buf);
+			if (client_hal_fd >= 0) {
+				send_last_data(client_hal_fd);
+			}
 		} else {
 			D("unknown buf: %s\n", buf);
 		}
