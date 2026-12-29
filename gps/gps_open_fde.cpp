@@ -56,6 +56,7 @@ typedef struct {
     int                     fd;
     GpsCallbacks            callbacks;
     pthread_t               thread;
+    pthread_t               server_thread;
     int                     control[2];
 } GpsState;
 
@@ -139,9 +140,6 @@ static double str2float(const char* p, const char* end)
 typedef struct {
     int     pos;
     int     overflow;
-    int     utc_year;
-    int     utc_mon;
-    int     utc_day;
     GpsLocation  fix;
     gps_location_callback  callback;
     char    in[1024];
@@ -153,38 +151,17 @@ static void nmea_reader_init(NmeaReader* r)
 
     r->pos      = 0;
     r->overflow = 0;
-    r->utc_year = -1;
-    r->utc_mon  = -1;
-    r->utc_day  = -1;
     r->callback = NULL;
     r->fix.size = sizeof(r->fix);
 }
 
 static int nmea_reader_update_time(NmeaReader* r)
 {
-    struct tm  tm;
-    time_t     fix_time;
-    if (r->utc_year < 0) {
-        // no date yet, get current one
-        time_t  now = time(NULL);
-        gmtime_r(&now, &tm);
-        r->utc_year = tm.tm_year + 1900;
-        r->utc_mon  = tm.tm_mon + 1;
-        r->utc_day  = tm.tm_mday;
-    }	
-	time_t utc_time = time(NULL);
-	struct tm *local_tm = localtime(&utc_time);
-
-    tm.tm_hour  = local_tm->tm_hour;
-    tm.tm_min   = local_tm->tm_min;
-    tm.tm_sec   = local_tm->tm_sec;
-    tm.tm_year  = r->utc_year - 1900;
-    tm.tm_mon   = r->utc_mon - 1;
-    tm.tm_mday  = r->utc_day;
-    tm.tm_isdst = -1;
-
-    fix_time = timegm(&tm);
-    r->fix.timestamp = (long long)fix_time * 1000;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return -1;
+    }
+    r->fix.timestamp = (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
     return 0;
 }
 
@@ -364,7 +341,10 @@ static void nmea_reader_parse(NmeaReader* r)
 static void nmea_reader_addc(NmeaReader* r, int c)
 {
     if (r->overflow) {
-        r->overflow = (c != '\n');
+        if (c == 'M' || c == '\n') {
+            r->overflow = 0;
+            r->pos = 0;
+        }
         return;
     }
 
@@ -394,18 +374,20 @@ enum {
 
 static void gps_state_done(GpsState* s)
 {
-    // tell the thread to quit, and wait for it
-    char   cmd = CMD_QUIT;
-    void*  dummy;
-    write(s->control[0], &cmd, 1);
-    pthread_join(s->thread, &dummy);
+    if (s->control[0] >= 0) {
+        char   cmd = CMD_QUIT;
+        void*  dummy;
+        write(s->control[0], &cmd, 1);
+        if (s->thread) {
+            pthread_join(s->thread, &dummy);
+        }
+        close(s->control[0]); s->control[0] = -1;
+        close(s->control[1]); s->control[1] = -1;
+    }
 
-    // close the control socket pair
-    close(s->control[0]); s->control[0] = -1;
-    close(s->control[1]); s->control[1] = -1;
-
-    // close connection to the QEMU GPS daemon
-    close(s->fd); s->fd = -1;
+    if (s->fd >= 0) {
+        close(s->fd); s->fd = -1;
+    }
     s->init = 0;
 }
 
@@ -462,17 +444,23 @@ static int Socket(int family, int type, int protocol)
 	}
 	return(n);
 }
-static void Bind(int fd, const struct sockaddr *sa, socklen_t salen)
+
+static int Bind(int fd, const struct sockaddr *sa, socklen_t salen)
 {
 	if (bind(fd, sa, salen) < 0) {
 		D("bind error: %s", strerror(errno));
+		return -1;
 	}
+	return 0;
 }
-static void Listen(int fd, int backlog)
+
+static int Listen(int fd, int backlog)
 {
 	if (listen(fd, backlog) < 0) {
 		D("listen error: %s", strerror(errno));
+		return -1;
 	}
+	return 0;
 }
 
 static void Close(int fd)
@@ -575,11 +563,13 @@ static void gps_state_thread(void*  arg)
     int rrr = epoll_register(epoll_fd, control_fd);
 	if (rrr < 0) {
 		D("epoll_register(control_fd) unexpected error: %s", strerror(errno));
+		close(epoll_fd);
 		return;
 	}
     rrr = epoll_register(epoll_fd, gps_fd);
 	if (rrr < 0) {
 		D("epoll_register(gps_fd) unexpected error: %s", strerror(errno));
+		close(epoll_fd);
 		return;
 	}
 
@@ -629,12 +619,40 @@ static void gps_state_thread(void*  arg)
 			}
 		}
         for (ne = 0; ne < nevents; ne++) {
-            if ((events[ne].events & (EPOLLERR|EPOLLHUP)) != 0) {
-                D("EPOLLERR or EPOLLHUP after epoll_wait() !?");
-                return;
+            int fd = events[ne].data.fd;
+            if ((events[ne].events & (EPOLLERR|EPOLLHUP)) != 0 ||
+                (events[ne].events & EPOLLIN) == 0) {
+                if (fd == control_fd) {
+                    D("control_fd error/hup, gps thread exiting");
+                    close(epoll_fd);
+                    return;
+                }
+                if (fd == gps_fd) {
+                    D("gps_fd error/hup, reconnecting to /tmp/unix.str");
+                    epoll_ctl(epoll_fd, EPOLL_CTL_DEL, gps_fd, NULL);
+                    Close(gps_fd);
+                    gps_fd = -1;
+                    int retry = 0;
+                    while (!client(&gps_fd) && retry++ < 100) {
+                        Close(gps_fd);
+                        gps_fd = -1;
+                        usleep(100000);
+                    }
+                    if (gps_fd < 0) {
+                        close(epoll_fd);
+                        return;
+                    }
+                    state->fd = gps_fd;
+                    if (epoll_register(epoll_fd, gps_fd) < 0) {
+                        close(epoll_fd);
+                        return;
+                    }
+                    first_enter = true;
+                    continue;
+                }
+                continue;
             }
             if ((events[ne].events & EPOLLIN) != 0) {
-                int  fd = events[ne].data.fd;
 
                 if (fd == control_fd) {
                     char  cmd = 0xFF;
@@ -646,6 +664,7 @@ static void gps_state_thread(void*  arg)
 
                     if (cmd == CMD_QUIT) {
                         D("gps thread quitting on demand");
+                        close(epoll_fd);
                         return;
                     } else if (cmd == CMD_START) {
                         if (!started) {
@@ -708,62 +727,88 @@ void send_last_data(int fd)
 
 void * server(void * __unused arg)
 {
-	int client_hal_fd;
-	int 				listenfd, connfd;
-	socklen_t			clilen;
-	struct sockaddr_un	cliaddr, servaddr;
+    int client_hal_fd = -1;
+    int 				listenfd, connfd;
+    socklen_t			clilen;
+    struct sockaddr_un	cliaddr, servaddr;
 
-	listenfd = Socket(AF_LOCAL, SOCK_STREAM, 0);
+    listenfd = Socket(AF_LOCAL, SOCK_STREAM, 0);
+    if (listenfd < 0) {
+        return NULL;
+    }
 
-	unlink(unix_str_path.c_str());
-	bzero(&servaddr, sizeof(servaddr));
-	servaddr.sun_family = AF_LOCAL;
-	strcpy(servaddr.sun_path, unix_str_path.c_str());
+    unlink(unix_str_path.c_str());
+    bzero(&servaddr, sizeof(servaddr));
+    servaddr.sun_family = AF_LOCAL;
+    strcpy(servaddr.sun_path, unix_str_path.c_str());
 
-	Bind(listenfd, (struct sockaddr *) &servaddr, sizeof(servaddr));
-	int res = chmod(unix_str_path.c_str(),0666);
-	if(res) {
-		D("chmod fail!!(%s)", strerror(errno));
-	}
+    if (Bind(listenfd, (struct sockaddr *) &servaddr, sizeof(servaddr)) < 0) {
+        Close(listenfd);
+        return NULL;
+    }
+    int res = chmod(unix_str_path.c_str(),0666);
+    if(res) {
+        D("chmod fail!!(%s)", strerror(errno));
+    }
 
-	Listen(listenfd, 1024);
+    if (Listen(listenfd, 1024) < 0) {
+        Close(listenfd);
+        return NULL;
+    }
 
-	for (;;) {
-		clilen = sizeof(cliaddr);
-		if ((connfd = accept(listenfd, (struct sockaddr *) &cliaddr, &clilen)) < 0) {
-			if (errno == EINTR) {
-				continue;
-			} else {
-				D("accept error");
+    for (;;) {
+        clilen = sizeof(cliaddr);
+        connfd = accept(listenfd, (struct sockaddr *) &cliaddr, &clilen);
+        if (connfd < 0) {
+            if (errno == EINTR) {
+                continue;
             }
-		}
+            D("accept error: %s", strerror(errno));
+            continue;
+        }
 	    ssize_t		n;
 	    char		buf[4096];
-		if (((n = read(connfd, buf, 4096)) > 0) && (strncmp("H", buf, 1) == 0)) {
+        n = read(connfd, buf, sizeof(buf) - 1);
+        if (n <= 0) {
+            Close(connfd);
+            continue;
+        }
+        buf[n] = '\0';
+
+        if (strncmp("H", buf, 1) == 0) {
+            if (client_hal_fd >= 0 && client_hal_fd != connfd) {
+                Close(client_hal_fd);
+            }
             client_hal_fd = connfd;
-			usleep(5000);
-		    send_last_data(client_hal_fd);
-		} else if ((n > 0) && (strncmp("send", buf, 4) == 0)) {
-			send_last_data(client_hal_fd);
-		} else if ((n > 0) && (strncmp("$GPGGA,,", buf, strlen("$GPGGA,,")) == 0)) {
-			D("get buf: %s\n", buf);
-			Writen(client_hal_fd, (void *)buf, strlen(buf));
-			property_set("persist.fde.gnss", buf);
-			
-		} else {
-			D("unknown buf: %s\n", buf);
-		}
-		if (client_hal_fd != connfd) {
-		    Close(connfd);
-		}
-	}
+            usleep(5000);
+            send_last_data(client_hal_fd);
+            continue;
+        }
+
+        if (client_hal_fd >= 0) {
+            if (strncmp("send", buf, 4) == 0) {
+                send_last_data(client_hal_fd);
+            } else if (strncmp("$GPGGA,,", buf, strlen("$GPGGA,,")) == 0) {
+                D("get buf: %s\n", buf);
+                Writen(client_hal_fd, (void *)buf, strlen(buf));
+                property_set("persist.fde.gnss", buf);
+            } else {
+                D("unknown buf: %s\n", buf);
+            }
+        } else {
+            D("ignore command before HAL handshake: %s\n", buf);
+        }
+        Close(connfd);
+    }
 }
 
 static void gps_state_init(GpsState* state, GpsCallbacks* callbacks)
 {
-    state->init       = 1;
+    state->fd         = -1;
+    state->thread     = 0;
     state->control[0] = -1;
     state->control[1] = -1;
+    state->init       = 1;
     pthread_t tid;
 	int wait_count = 10000;
     int err = pthread_create(&tid, NULL, server, (void *)state);
@@ -771,6 +816,7 @@ static void gps_state_init(GpsState* state, GpsCallbacks* callbacks)
 	    D("pthread_create fail(%s)", strerror(errno));
 		goto Fail;
     }
+    state->server_thread = tid;
 	while (!client(&state->fd) && wait_count) {
         wait_count--;
 		Close(state->fd);
