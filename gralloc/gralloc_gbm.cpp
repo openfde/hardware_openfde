@@ -113,7 +113,7 @@ static std::vector<uint64_t> get_supported_modifiers(struct gbm_device *gbm, uin
 	std::vector<uint64_t> &modifiers = gbm_format_modifiers_map[format];
 
 	std::stringstream prop_name_stream;
-	prop_name_stream << "openfde.modifiers." << std::hex << format << ".";
+	prop_name_stream << "vendor.gfx.mod." << std::hex << format << ".";
 	std::string prop_name_base = prop_name_stream.str();
 	char modifier_prop[PROPERTY_VALUE_MAX];
 	int i = 0;
@@ -140,7 +140,7 @@ static uint32_t get_gbm_format(int format)
 
 	switch (format) {
 	case HAL_PIXEL_FORMAT_RGBA_8888:
-		if (property_get_bool("persist.openfde.invert_colors", false))
+		if (property_get_bool("persist.vendor.sys.invert_colors", false))
 			fmt = GBM_FORMAT_ARGB8888;
 		else
 			fmt = GBM_FORMAT_ABGR8888;
@@ -155,7 +155,7 @@ static uint32_t get_gbm_format(int format)
 		fmt = GBM_FORMAT_RGB565;
 		break;
 	case HAL_PIXEL_FORMAT_BGRA_8888:
-		if (property_get_bool("persist.openfde.invert_colors", false))
+		if (property_get_bool("persist.vendor.sys.invert_colors", false))
 			fmt = GBM_FORMAT_ABGR8888;
 		else
 			fmt = GBM_FORMAT_ARGB8888;
