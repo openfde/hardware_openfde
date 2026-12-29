@@ -204,7 +204,7 @@ extern "C" void sim_stop_scroll_timer(void) {
 }
 
 extern "C" void sim_reset_timer(void) {
-    property_set("fde.axis_converting_touch", "true");
+    property_set("vendor.sys.axis_converting_touch", "true");
 
     memset(&sim_timer, 0, sizeof(sim_timer));
 

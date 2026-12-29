@@ -317,7 +317,7 @@ finished_computing_scale(struct display *d)
     char property[PROPERTY_VALUE_MAX];
     int default_density = 180;
     std::string display_scale = std::to_string(d->scale);
-    property_set("openfde.display_scale", display_scale.c_str());
+    property_set("vendor.sys.display_scale", display_scale.c_str());
     if (property_get("ro.sf.lcd_density", property, nullptr) <= 0) {
         std::string lcd_density = std::to_string(int(default_density * d->scale));
         property_set("ro.sf.lcd_density", lcd_density.c_str());
@@ -330,12 +330,12 @@ void choose_width_height(struct display* display, int32_t hint_width, int32_t hi
     int height = hint_height;
 
     // Ignore hint it requested
-    if (property_get("persist.openfde.width", property, nullptr) > 0) {
+    if (property_get("persist.vendor.sys.width", property, nullptr) > 0) {
         display->isMaximized = false;
         width = atoi(property);
     }
 
-    if (property_get("persist.openfde.height", property, nullptr) > 0) {
+    if (property_get("persist.vendor.sys.height", property, nullptr) > 0) {
         display->isMaximized = false;
         height = atoi(property);
     }
@@ -416,8 +416,8 @@ pointer_handle_enter(void *data, struct wl_pointer *pointer,
     display->pointer_surface = surface;
     if (display->cursor_surface){
         display->serial = serial;
-        int32_t icon_hotspot_x = property_get_int32("fde.mouse_icon_hotspot_x", 5);
-        int32_t icon_hotspot_y = property_get_int32("fde.mouse_icon_hotspot_y", 5);
+        int32_t icon_hotspot_x = property_get_int32("vendor.sys.mouse_icon_hotspot_x", 5);
+        int32_t icon_hotspot_y = property_get_int32("vendor.sys.mouse_icon_hotspot_y", 5);
         wl_pointer_set_cursor(pointer, serial,
                               display->cursor_surface, icon_hotspot_x, icon_hotspot_y);
     }
@@ -644,7 +644,7 @@ x11_pointer_handle_axis(void *data,  uint32_t axis, int value)
                                      std::fmod(display->wheelAccumulatorX, step);
     }
 
-    if(property_get_bool("fde.click_as_touch", false)){
+    if(property_get_bool("vendor.sys.click_as_touch", false)){
         if(display->ctrl_key_pressed){
             if(!display->axis_simulation_two_finger_started){
                 display->axis_simulation_two_finger_started = true;
@@ -722,10 +722,10 @@ void on_button_press(void *data, xcb_button_press_event_t *xcb_button_event) {
     }
     ALOGI("display->ptrPrvX: %d, display->ptrPrvY: %d", display->ptrPrvX, display->ptrPrvY);
     if(xcb_button_event->detail == XCB_BUTTON_INDEX_1){
-        property_set("fde.axis_converting_touch", "false");
+        property_set("vendor.sys.axis_converting_touch", "false");
         display->mouse_left_btn_pressed = true;
         g_left_button_dragging.store(true);
-        last_display_id = property_get_int32("fde.last_display_id", 0);
+        last_display_id = property_get_int32("vendor.sys.last_display_id", 0);
     }
 
     sim_pointer_cancel_axis_to_touch(display, false, true);
@@ -735,7 +735,7 @@ void on_button_press(void *data, xcb_button_press_event_t *xcb_button_event) {
 
     // Left button convert to touch event, right button reserved mouse event
     if ( xcb_button_event->detail != 2 &&
-            ((xcb_button_event->detail == 1 && property_get_bool("fde.click_as_touch", false)) || display->isTouchDown)
+            ((xcb_button_event->detail == 1 && property_get_bool("vendor.sys.click_as_touch", false)) || display->isTouchDown)
             && !display->isMouseLeftDown
     ) {
         struct timespec rt;
@@ -816,7 +816,7 @@ void on_button_release(void *data, xcb_button_release_event_t *xcb_button_event)
     }
 
     // Left button convert to touch event, right button reserved mouse event
-    if(((xcb_button_event->detail == 1 && property_get_bool("fde.click_as_touch", false)) || display->isTouchDown) && !display->isMouseLeftDown) {
+    if(((xcb_button_event->detail == 1 && property_get_bool("vendor.sys.click_as_touch", false)) || display->isTouchDown) && !display->isMouseLeftDown) {
         // convert pointer event to touch event
         sim_pointer_button_to_touch_up(display);
     }else{
@@ -865,13 +865,13 @@ void on_button_release(void *data, xcb_button_release_event_t *xcb_button_event)
                 x = int(x * display->x11_to_aosp_scale_x);
                 y = int(y * display->x11_to_aosp_scale_y);
                 int android_abs_x = x;
-                const int currentDisplayId = property_get_int32("fde.last_display_id", 0);
+                const int currentDisplayId = property_get_int32("vendor.sys.last_display_id", 0);
                 if (last_display_id != currentDisplayId) {
                     if (display->display_type == HWC_DISPLAY_PRIMARY && currentDisplayId != 0) {
                         android_abs_x = x - display->width;
                     } else if (display->display_type == HWC_DISPLAY_EXTERNAL
                             && currentDisplayId == 0) {
-                        android_abs_x = x + property_get_int32("openfde.display_width", 0);
+                        android_abs_x = x + property_get_int32("vendor.sys.display_width", 0);
                     }
                 }
                 SIM_ADD_EVENT(EV_ABS, ABS_X, android_abs_x);
@@ -918,7 +918,7 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
 
     // 物理跨屏检测。x11 每个 display 一个全屏窗口,事件只投递给指针所在
     // 屏的 event_loop_thread,所以"上一次与本次 motion 来自不同 display"
-    // 就是可靠的物理跨屏信号,不再依赖 root_x 与 openfde.display_width 的
+    // 就是可靠的物理跨屏信号,不再依赖 root_x 与 vendor.sys.display_width 的
     // 比较(那个判据在单屏 + 双 x11 monitor 场景下会误判)。
     const bool cross_enabled = g_android_external_display_open.load();
     if (cross_enabled && g_last_motion_display != -1
@@ -986,24 +986,24 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
         // 修正失效,窗口跑到另一屏而 ABS 仍指向旧屏,光标与窗口分家。
         if(g_left_button_dragging.load()){
             //Android跨屏了
-            if(last_display_id != property_get_int32("fde.last_display_id", 0)){
+            if(last_display_id != property_get_int32("vendor.sys.last_display_id", 0)){
                 //起始屏幕是主屏
                 if(display->display_type == HWC_DISPLAY_PRIMARY){
                     //Android焦点在扩展屏
-                    if(property_get_int32("fde.last_display_id", 0) != 0){
+                    if(property_get_int32("vendor.sys.last_display_id", 0) != 0){
                         android_abs_x = x - display->width;
                     }
                 }
                 //起始屏幕是扩展屏
                 if(display->display_type == HWC_DISPLAY_EXTERNAL){
                     //Android焦点在主屏
-                    if(property_get_int32("fde.last_display_id", 0) == 0){
-                        android_abs_x = x + property_get_int32("openfde.display_width", 0);
+                    if(property_get_int32("vendor.sys.last_display_id", 0) == 0){
+                        android_abs_x = x + property_get_int32("vendor.sys.display_width", 0);
                     }
                 }
             }
         }
-        // 不再根据 root_x 与 openfde.display_width 比较去 warp 光标。
+        // 不再根据 root_x 与 vendor.sys.display_width 比较去 warp 光标。
         // 单屏时 x11 两块物理屏同属一个 Android 主屏,越过 root_x 边界只是
         // 普通移动;双屏时跨屏对齐交给下面的强推 REL 完成。
 
@@ -1036,14 +1036,14 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
         // 重排。水平布局推 REL_X,垂直布局推 REL_Y,符号必须与拓扑一致。
         // 提到 cross_enabled 块外,拖动期间的 REL_Y 限幅也需要 vertical。
         char pos_prop[PROPERTY_VALUE_MAX] = {0};
-        property_get("openfde.external_position", pos_prop, "right");
+        property_get("vendor.sys.external_position", pos_prop, "right");
         const bool vertical = (strcmp(pos_prop, "top") == 0
                            || strcmp(pos_prop, "bottom") == 0);
         const bool external_positive = (strcmp(pos_prop, "right") == 0
                                     || strcmp(pos_prop, "bottom") == 0);
         if (cross_enabled) {
             const bool phys_on_primary = (display->display_type == HWC_DISPLAY_PRIMARY);
-            const bool android_on_primary = (property_get_int32("fde.last_display_id", 0) == 0);
+            const bool android_on_primary = (property_get_int32("vendor.sys.last_display_id", 0) == 0);
 
             if (g_cross_pending) {
                 // 跨屏首帧的局部差值是"从上一屏边缘跳到本屏边缘"的假位移,
@@ -1065,7 +1065,7 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
             // 分叉兜底:物理屏与 Android 焦点屏不一致时,在同批事件里叠加
             // 一个大位移,逼 InputFlinger 沿真实方向切屏。ABS 恒为本屏局部
             // 坐标,切屏后的落点由同批/后续 ABS 精确纠正。
-            // 帧数上限防止某个异常 fde.last_display_id(例如 7)导致一直推。
+            // 帧数上限防止某个异常 vendor.sys.last_display_id(例如 7)导致一直推。
             if (g_cross_boost_frames > 0 && phys_on_primary != android_on_primary
                     && !g_left_button_dragging.load()) {
                 const bool push_to_external = !phys_on_primary;
@@ -1088,7 +1088,7 @@ void on_motion_notify(void *data, xcb_motion_notify_event_t *xcb_event) {
             // 拖动期间限制每帧 REL 的相对位移:太小(±8)会让窗口跟不上
             // 物理光标,太大又会在跨屏瞬间把窗口推到目标屏边缘。用可调
             // 上限兜底,ABS 仍由 root 坐标重建负责精确落点。
-            int limit = property_get_int32("persist.openfde.drag_rel_limit", 128);
+            int limit = property_get_int32("persist.vendor.sys.drag_rel_limit", 128);
             if (limit <= 0) limit = 128;
             inject_relx = std::max(-limit, std::min(limit, inject_relx));
             // 垂直布局(上下拓扑)下强推走 REL_Y,同样需要限幅:±4500 会让
@@ -1831,7 +1831,7 @@ void *event_loop_thread(void *arg) {
                         if (it->second->xcbwindow == focused_win){
                             ALOGI("Task %s focus_in", it->first.c_str());
                             if (display->task != nullptr) {
-                                if (it->first != "Openfde" && it->first != "none" && it->first != "0") {
+                                if (it->first != "Launcher" && it->first != "none" && it->first != "0") {
                                     if(isValidInteger(it->first)){
                                         taskId = stoi(it->first);
                                     }
@@ -1922,7 +1922,7 @@ void *event_loop_thread(void *arg) {
                                 it->second->wm_protocols, it->second->wm_delete_window);
                             if (cm->type == it->second->wm_protocols && cm->data.data32[0] == it->second->wm_delete_window) {
                                 if (display->task != nullptr) {
-                                    if (it->first != "Openfde" && it->first != "none" && it->first != "0") {
+                                    if (it->first != "Launcher" && it->first != "none" && it->first != "0") {
                                         ALOGI("remove task %s", it->first.c_str());
                                         if(isValidInteger(it->first)){
                                             property_set(("fde_running_task_" + it->first).c_str(), "false");
@@ -1959,7 +1959,7 @@ void *event_loop_thread(void *arg) {
                             if (it->second->xcbwindow == focus_window){
                                 ALOGI("XCB_BUTTON_PRESS Task %s gained focus", it->first.c_str());
                                 if (display->task != nullptr) {
-                                    if (it->first != "Openfde" && it->first != "none" && it->first != "0") {
+                                    if (it->first != "Launcher" && it->first != "none" && it->first != "0") {
                                         if(isValidInteger(it->first)){
                                             taskId = stoi(it->first);
                                         }
@@ -2353,7 +2353,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
         const hidl_string appID_hidl(appID);
         hidl_string appName_hidl(appID);
 	//rename the appid to Openfde to match the desktop file name openfde.desktop 
-        if (appID != "Openfde" && display->task)
+        if (appID != "Launcher" && display->task)
             display->task->getAppName(appID_hidl, [&](const hidl_string &value)
                                       {
 				       appID_title = value;
@@ -2362,7 +2362,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
 	     appID_title = appID;
 	}
 
-        if (appID != "Openfde")
+        if (appID != "Launcher")
             appID = "openfde." + appID;
    
     finished_computing_scale(display);
@@ -3183,7 +3183,7 @@ static void *topology_publish_thread(void *)
         g_published_topology_position.store(position);
         const char *value = position == 1 ? "left" : position == 2 ? "right"
                           : position == 3 ? "top" : "bottom";
-        property_set("openfde.external_position", value);
+        property_set("vendor.sys.external_position", value);
         const int tid = current_tid();
         ALOGI(TOPO_FMT "pub-fire: pos=%d (%s) changed=%d tid=%d",
               decision, position, value, changed, tid);
@@ -3292,7 +3292,7 @@ create_display(const char *gralloc, int target, bool is_nvidia)
         publish_external_display_position(display, &snap);
     }
 
-    display->multi_windows = property_get_bool("persist.openfde.multi_windows", false);
+    display->multi_windows = property_get_bool("persist.vendor.sys.multi_windows", false);
     if(display->multi_windows){
         display->im = xcb_xim_create(display->xcbconnection, display->screen_default_nbr, NULL);
         xcb_xim_set_im_callback(display->im, &callback, display);
@@ -3309,7 +3309,7 @@ create_display(const char *gralloc, int target, bool is_nvidia)
 
     display->internalCapsLockState = false;
     display->internalNumLockState = false;
-    property_set("openfde.x11.display", "1");
+    property_set("vendor.sys.x11_mode", "1");
     sem_init(&display->egl_go, 0, 0);
     sem_init(&display->egl_done, 0, 0);
 
@@ -3364,7 +3364,7 @@ create_display(const char *gralloc, int target, bool is_nvidia)
     struct display *d = (struct display*)display;
     d->ptrPrvX = 0;
     d->ptrPrvY = 0;
-    d->reverseScroll = property_get_bool("persist.waydroid.reverse_scrolling", false);
+    d->reverseScroll = property_get_bool("persist.vendor.reverse_scrolling", false);
 
     d->input_fd[INPUT_POINTER] = -1;
     mkfifo(INPUT_PIPE_NAME[INPUT_POINTER], S_IRWXO | S_IRWXG | S_IRWXU);

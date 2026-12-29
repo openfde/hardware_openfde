@@ -50,6 +50,7 @@ cc_library_shared {
     ],
     srcs: [
         "wayland/hwcomposer.cpp",
+        "drm/hwcomposer.cpp",
         "wayland/wayland-hwc.cpp",
         "wayland/OpenfdeWindow.cpp",
         "wayland/egl-tools.cpp",

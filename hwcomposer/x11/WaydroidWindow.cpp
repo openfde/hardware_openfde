@@ -105,8 +105,8 @@ Return<bool> OpenfdeWindow::minimize(const hidl_string& packageName) {
    if (!mDisplay->xcbconnection)
         return false;
 
-    property_get("openfde.active_apps", property, "Openfde");
-    if (!strcmp(property, "Openfde"))
+    property_get("vendor.sys.active_apps", property, "Launcher");
+    if (!strcmp(property, "Launcher"))
         return false;
 
     std::scoped_lock lock(mDisplay->windowsMutex);
@@ -159,9 +159,9 @@ Return<void> OpenfdeWindow::setPointerCapture(const hidl_string& packageName, bo
 
     char property[PROPERTY_VALUE_MAX];
     std::string windowName = packageName.c_str();
-    property_get("openfde.active_apps", property, "Openfde");
-    if (!strcmp(property, "Openfde")) {
-        windowName = "Openfde";
+    property_get("vendor.sys.active_apps", property, "Launcher");
+    if (!strcmp(property, "Launcher")) {
+        windowName = "Launcher";
     }
 
     std::scoped_lock lock(mDisplay->windowsMutex);
@@ -216,8 +216,8 @@ Return<void> OpenfdeWindow::setIdleInhibit(const hidl_string& task, bool enabled
     if (enabled)
         return Void();
 
-    property_get("openfde.active_apps", property, "Openfde");
-    if (!strcmp(property, "Openfde"))
+    property_get("vendor.sys.active_apps", property, "Launcher");
+    if (!strcmp(property, "Launcher"))
         taskID = "0";
 
     return Void();

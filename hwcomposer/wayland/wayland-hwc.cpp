@@ -452,7 +452,7 @@ finished_computing_scale(struct display *d)
     char property[PROPERTY_VALUE_MAX];
     int default_density = 180;
     std::string display_scale = std::to_string(d->scale);
-    property_set("openfde.display_scale", display_scale.c_str());
+    property_set("vendor.sys.display_scale", display_scale.c_str());
     if (property_get("ro.sf.lcd_density", property, nullptr) <= 0) {
         std::string lcd_density = std::to_string(int(default_density * d->scale));
         property_set("ro.sf.lcd_density", lcd_density.c_str());
@@ -465,12 +465,12 @@ void choose_width_height(struct display* display, int32_t hint_width, int32_t hi
     int height = hint_height;
 
     // Ignore hint it requested
-    if (property_get("persist.openfde.width", property, nullptr) > 0) {
+    if (property_get("persist.vendor.sys.width", property, nullptr) > 0) {
         display->isMaximized = false;
         width = atoi(property);
     }
 
-    if (property_get("persist.openfde.height", property, nullptr) > 0) {
+    if (property_get("persist.vendor.sys.height", property, nullptr) > 0) {
         display->isMaximized = false;
         height = atoi(property);
     }
@@ -514,7 +514,7 @@ xdg_toplevel_handle_close(void *data, struct xdg_toplevel *)
     if (window->display->task != nullptr) {
         if (window->taskID != "none") {
             if (window->taskID == "0") {
-                property_set("openfde.active_apps", "none");
+                property_set("vendor.sys.active_apps", "none");
                 window->display->task->removeAllVisibleRecentTasks();
             } else {
                 window->display->task->removeTask(stoi(window->taskID));
@@ -673,7 +673,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
             xdg_toplevel_set_maximized(window->xdg_toplevel);
         const hidl_string appID_hidl(appID);
         hidl_string appName_hidl(appID);
-        if (appID != "Openfde" && display->task)
+        if (appID != "Launcher" && display->task)
             display->task->getAppName(appID_hidl, [&](const hidl_string &value)
                                       { xdg_toplevel_set_title(window->xdg_toplevel, value.c_str()); });
         else
@@ -686,7 +686,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
             }
         }
 
-        if (appID != "Openfde")
+        if (appID != "Launcher")
             appID = "openfde." + appID;
         xdg_toplevel_set_app_id(window->xdg_toplevel, appID.c_str());
     } else if (display->shell) {
@@ -700,7 +700,7 @@ create_window(struct display *display, bool use_subsurfaces, std::string appID, 
             wl_shell_surface_set_maximized(window->shell_surface, display->output);
         const hidl_string appID_hidl(appID);
         hidl_string appName_hidl(appID);
-        if (appID != "Openfde" && display->task)
+        if (appID != "Launcher" && display->task)
             display->task->getAppName(appID_hidl, [&](const hidl_string &value)
                                       { wl_shell_surface_set_title(window->shell_surface, value.c_str()); });
         else
@@ -810,7 +810,7 @@ keyboard_handle_keymap(void *, struct wl_keyboard *,
             std::string layout_name(namep);
             std::string layout_id = layout_name.substr(0, layout_name.find(' '));
             std::transform(layout_id.begin(), layout_id.end(), layout_id.begin(), ::tolower);
-            property_set("openfde.keyboard_layout", layout_id.c_str());
+            property_set("vendor.sys.keyboard_layout", layout_id.c_str());
         }
 
         xkb_keymap_unref(xkb_keymap);
@@ -902,8 +902,8 @@ pointer_handle_enter(void *data, struct wl_pointer *pointer,
     display->pointer_surface = surface;
     if (display->cursor_surface){
         display->serial = serial;
-        int32_t icon_hotspot_x = property_get_int32("fde.mouse_icon_hotspot_x", 5);
-        int32_t icon_hotspot_y = property_get_int32("fde.mouse_icon_hotspot_y", 5);
+        int32_t icon_hotspot_x = property_get_int32("vendor.sys.mouse_icon_hotspot_x", 5);
+        int32_t icon_hotspot_y = property_get_int32("vendor.sys.mouse_icon_hotspot_y", 5);
         wl_pointer_set_cursor(pointer, serial,
                               display->cursor_surface, icon_hotspot_x, icon_hotspot_y);
     }
@@ -1031,11 +1031,11 @@ pointer_handle_button(void *data, struct wl_pointer *,
     }
 
     if(button == BTN_LEFT && state == WL_POINTER_BUTTON_STATE_PRESSED){
-        property_set("fde.axis_converting_touch", "false");
+        property_set("vendor.sys.axis_converting_touch", "false");
     }
 
     // Left button convert to touch event, right button reserved mouse event
-    if(((button == BTN_LEFT && property_get_bool("fde.click_as_touch", false)) || display->isTouchDown) && !display->isMouseLeftDown) {
+    if(((button == BTN_LEFT && property_get_bool("vendor.sys.click_as_touch", false)) || display->isTouchDown) && !display->isMouseLeftDown) {
         // convert pointer event to touch event
         if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
             sim_pointer_button_to_touch_down(display);
@@ -1112,7 +1112,7 @@ pointer_handle_axis(void *data, struct wl_pointer *,
                                      std::fmod(display->wheelAccumulatorX, step);
     }
 
-    if(property_get_bool("fde.click_as_touch", false)){
+    if(property_get_bool("vendor.sys.click_as_touch", false)){
         sim_reset_timer();
         if(display->ctrl_key_pressed){
             if(!display->axis_simulation_two_finger_started){
@@ -1595,7 +1595,7 @@ seat_handle_capabilities(void *data, struct wl_seat *seat, uint32_t wl_caps)
         d->ptrPrvX = 0;
         d->ptrPrvY = 0;
         d->isTouchDown = false;
-        d->reverseScroll = property_get_bool("persist.openfde.reverse_scrolling", false);
+        d->reverseScroll = property_get_bool("persist.vendor.reverse_scrolling", false);
         mkfifo(INPUT_PIPE_NAME[INPUT_POINTER], S_IRWXO | S_IRWXG | S_IRWXU);
         chown(INPUT_PIPE_NAME[INPUT_POINTER], 1000, 1000);
         wl_pointer_add_listener(d->pointer, &pointer_listener, d);
@@ -1712,7 +1712,7 @@ dmabuf_modifiers(void *data, struct zwp_linux_dmabuf_v1 * dmabuf,
 
         std::stringstream prop_name_stream;
         std::stringstream prop_value_stream;
-        prop_name_stream << "openfde.modifiers." << std::hex << format << "." << std::dec << d->modifiers[format].size();
+        prop_name_stream << "vendor.gfx.mod." << std::hex << format << "." << std::dec << d->modifiers[format].size();
         prop_value_stream << std::hex << modifier;
         std::string prop_name = prop_name_stream.str();
         std::string prop_value = prop_value_stream.str();
@@ -2251,7 +2251,7 @@ registry_handle_global(void *data, struct wl_registry *registry,
             }
         }
     }else if (strcmp(interface, "wp_presentation") == 0) {
-        bool no_presentation = property_get_bool("persist.openfde.no_presentation", false);
+        bool no_presentation = property_get_bool("persist.vendor.sys.no_presentation", false);
         if (!no_presentation) {
             d->presentation = (struct wp_presentation*)wl_registry_bind(registry, id,
                     &wp_presentation_interface, 1);
@@ -2388,7 +2388,7 @@ create_display(const char *gralloc, int target)
     display->isMaximized = true;
     display->display_type = target;
     display->display = wl_display_connect(NULL);
-    display->multi_windows = property_get_bool("persist.openfde.multi_windows", false);
+    display->multi_windows = property_get_bool("persist.vendor.sys.multi_windows", false);
     ALOGI("WAYLAND_DISPLAY: %s", getenv("WAYLAND_DISPLAY"));
     ALOGI("XDG_RUNTIME_DIR: %s", getenv("XDG_RUNTIME_DIR"));
     if (!display->display) {

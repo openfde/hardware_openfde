@@ -55,7 +55,7 @@ int screen_config_density_for_width(int width) {
 }
 
 bool screen_config_density_by_width_enabled() {
-    return property_get_bool("persist.openfde.density_by_width", 1);
+    return property_get_bool("persist.vendor.sys.density_by_width", 1);
 }
 
 void screen_configs_init(int realWidth, int realHeight) {
@@ -170,12 +170,12 @@ void screen_config_publish_active_size(int width, int height) {
     // getAttribute() only updates these properties when the active config's
     // attributes are queried, which is not guaranteed on a config switch.
     char property[PROPERTY_VALUE_MAX];
-    if (property_get("persist.openfde.width_padding", property, nullptr) > 0)
+    if (property_get("persist.vendor.sys.width_padding", property, nullptr) > 0)
         width -= atoi(property);
-    if (property_get("persist.openfde.height_padding", property, nullptr) > 0)
+    if (property_get("persist.vendor.sys.height_padding", property, nullptr) > 0)
         height -= atoi(property);
-    property_set("openfde.display_width", std::to_string(width).c_str());
-    property_set("openfde.display_height", std::to_string(height).c_str());
+    property_set("vendor.sys.display_width", std::to_string(width).c_str());
+    property_set("vendor.sys.display_height", std::to_string(height).c_str());
 }
 
 bool screen_config_pick_nearest(int width, int height, int *outWidth, int *outHeight) {

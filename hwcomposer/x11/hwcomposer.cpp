@@ -172,7 +172,7 @@ class X11Backend : public Hwc2Backend {
     // listener, which fan-outs to IOpenfdeDisplayCallback@1.4 subscribers.
     static void onDisplayTopology(int32_t position, void* userdata);
 
-    // Creates the initial "Openfde" window matching the desktop file, for
+    // Creates the initial "Launcher" window matching the desktop file, for
     // the primary display and for the external one when present
     void createInitialWindows();
 
@@ -391,8 +391,8 @@ bool X11Backend::applyCursorImage(Hwc2Display& display, Hwc2Layer& layer) {
         ALOGE("Failed to get x11 buffer");
         return false;
     }
-    int32_t icon_hotspot_x = property_get_int32("fde.mouse_icon_hotspot_x", 5);
-    int32_t icon_hotspot_y = property_get_int32("fde.mouse_icon_hotspot_y", 5);
+    int32_t icon_hotspot_x = property_get_int32("vendor.sys.mouse_icon_hotspot_x", 5);
+    int32_t icon_hotspot_y = property_get_int32("vendor.sys.mouse_icon_hotspot_y", 5);
     setCustomCursor(disp, buf->xpicture, icon_hotspot_x, icon_hotspot_y, windows);
     return true;
 }
@@ -793,7 +793,7 @@ static void dri3PublishModifiersToGralloc(struct display *display) {
         const unsigned int fourcc = (unsigned int)kFormats[f];
         for (int i = 0; i < count; ++i) {
             char name[128], value[64];
-            snprintf(name, sizeof(name), "openfde.modifiers.%x.%d", fourcc, i);
+            snprintf(name, sizeof(name), "vendor.gfx.mod.%x.%d", fourcc, i);
             snprintf(value, sizeof(value), "%llx",
                      (unsigned long long)s_dri3_x_modifiers[i]);
             if (property_set(name, value) != 0)
@@ -1176,37 +1176,37 @@ Error X11Backend::present(Hwc2Display& display) {
     }
 
     /*
-     * In prop "persist.openfde.multi_windows" we detect HWC let SF rander layers
+     * In prop "persist.vendor.sys.multi_windows" we detect HWC let SF rander layers
      * And just show the target client layer (single windows mode) or
      * render each layers in X11 windows.
-     * In prop "openfde.active_apps" we choose what to be shown in window
+     * In prop "vendor.sys.active_apps" we choose what to be shown in window
      * and here if HWC is in single mode we show the screen only if any task are in screen
      * and in multi windows mode we group layers with same task ID in a X11 window.
-     * And in prop "openfde.blacklist_apps" we select apps to not show in display.
+     * And in prop "vendor.sys.blacklist_apps" we select apps to not show in display.
      *
-     * "openfde.active_apps" prop can be:
+     * "vendor.sys.active_apps" prop can be:
      * "none": No windows
-     * "Openfde": Shows android screen in a single window
+     * "Launcher": Shows android screen in a single window
      * "AppID": Shows apps in related windows as explained above
      */
     // The external display tracks its own set of active apps
-    property_get(disp->display_type == HWC_DISPLAY_EXTERNAL ? "openfde1.active_apps"
-                                                           : "openfde.active_apps",
+    property_get(disp->display_type == HWC_DISPLAY_EXTERNAL ? "vendor.sys.active_apps_1"
+                                                           : "vendor.sys.active_apps",
                  property, "none");
     std::string active_apps = std::string(property);
     std::string blacklist_apps = std::string("com.android.launcher3");
-    property_get("openfde.blacklist_apps", property, "");
+    property_get("vendor.sys.blacklist_apps", property, "");
     if (strlen(property) > 0 && strncmp(property, "com.android.launcher3", strlen("com.android.launcher3")) != 0) {
         blacklist_apps = blacklist_apps + ":" + std::string(property);
     }
     std::string single_layer_tid;
     std::string single_layer_aid;
 
-    if (active_apps != "Openfde" && !property_get_bool("openfde.background_start", true)) {
+    if (active_apps != "Launcher" && !property_get_bool("vendor.sys.background_start", true)) {
         for (auto* layer : layers) {
             if (layer->getName().rfind("BootAnimation#", 0) == 0) {
                 // force single window mode during boot animation
-                active_apps = "Openfde";
+                active_apps = "Launcher";
                 break;
             }
         }
@@ -1215,7 +1215,7 @@ Error X11Backend::present(Hwc2Display& display) {
     // Debounced: only after the X11 size has been stable for 500ms.
     int64_t pending = disp->target_request_ms.load();
     if (pending && disp->display_type == HWC_DISPLAY_PRIMARY &&
-        property_get_bool("persist.openfde.auto_resolution", 1)) {
+        property_get_bool("persist.vendor.sys.auto_resolution", 1)) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         int64_t now = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
@@ -1247,10 +1247,10 @@ Error X11Backend::present(Hwc2Display& display) {
         }
         windows.clear();
 
-        property_set("openfde.open_windows", "0");
+        property_set("vendor.sys.open_windows", "0");
         return Error::None;
-    } else if (active_apps == "Openfde") {
-        // Clear all open windows if there's any and just keep "Openfde"
+    } else if (active_apps == "Launcher") {
+        // Clear all open windows if there's any and just keep "Launcher"
         if (windows.find(active_apps) == windows.end() || !windows[active_apps]->isActive) {
             for (auto it = windows.begin(); it != windows.end(); it++) {
                 if (it->second) {
@@ -1299,14 +1299,14 @@ Error X11Backend::present(Hwc2Display& display) {
             }
             windows.clear();
 
-            property_set("openfde.open_windows", "0");
+            property_set("vendor.sys.open_windows", "0");
             return Error::None;
         }
         bool shouldCloseLeftover = true;
         for (auto it = windows.cbegin(); it != windows.cend();) {
             if (it->second) {
                 // This window is closed, but android is still showing leftover layers, we detect it here
-                if (!it->second->isActive || it->first == "Openfde") {
+                if (!it->second->isActive || it->first == "Launcher") {
                     for (auto* layer : layers) {
                         const std::string& layer_name = layer->getName();
                         if (layer_name.substr(0, 4) == "TID:") {
@@ -1322,7 +1322,7 @@ Error X11Backend::present(Hwc2Display& display) {
                         windows.erase(it++);
                         shouldCloseLeftover = true;
                         std::string windows_size_str = std::to_string(windows.size());
-                        property_set("openfde.open_windows", windows_size_str.c_str());
+                        property_set("vendor.sys.open_windows", windows_size_str.c_str());
                     } else
                         ++it;
                 } else
@@ -1365,7 +1365,7 @@ Error X11Backend::present(Hwc2Display& display) {
                     destroy_window(it->second, mIsNvidia);
                 windows.erase(it++);
                 std::string windows_size_str = std::to_string(windows.size());
-                property_set("openfde.open_windows", windows_size_str.c_str());
+                property_set("vendor.sys.open_windows", windows_size_str.c_str());
             } else {
                 ++it;
             }
@@ -1381,13 +1381,13 @@ Error X11Backend::present(Hwc2Display& display) {
                           int acquireFence) {
         struct window *window = NULL;
 
-        if (active_apps == "Openfde") {
+        if (active_apps == "Launcher") {
             // Show everything in a single window
             if (windows.find(active_apps) == windows.end()) {
                 windows[active_apps] = create_window(disp, mUseSubsurface, active_apps, "0",
                                                      {0, 0, 0, 255}, mIsNvidia);
                 std::string windows_size_str = std::to_string(windows.size());
-                property_set("openfde.open_windows", windows_size_str.c_str());
+                property_set("vendor.sys.open_windows", windows_size_str.c_str());
             }
             window = windows[active_apps];
         } else if (!mMultiWindows) {
@@ -1396,7 +1396,7 @@ Error X11Backend::present(Hwc2Display& display) {
                     windows[single_layer_tid] = create_window(disp, mUseSubsurface, single_layer_aid,
                                                               single_layer_tid, {0, 0, 0, 255}, mIsNvidia);
                     std::string windows_size_str = std::to_string(windows.size());
-                    property_set("openfde.open_windows", windows_size_str.c_str());
+                    property_set("vendor.sys.open_windows", windows_size_str.c_str());
                 }
                 window = windows[single_layer_tid];
             }
@@ -1422,7 +1422,7 @@ Error X11Backend::present(Hwc2Display& display) {
                         windows[layer_tid] = create_window(disp, mUseSubsurface, layer_aid,
                                                            layer_tid, {0, 0, 0, 0}, mIsNvidia);
                         std::string windows_size_str = std::to_string(windows.size());
-                        property_set("openfde.open_windows", windows_size_str.c_str());
+                        property_set("vendor.sys.open_windows", windows_size_str.c_str());
                     }
                     if (windows.find(layer_tid) != windows.end())
                         window = windows[layer_tid];
@@ -1440,7 +1440,7 @@ Error X11Backend::present(Hwc2Display& display) {
                     windows[LayerRawName] = create_window(disp, mUseSubsurface, LayerRawName,
                                                           "none", {0, 0, 0, 0}, mIsNvidia);
                     std::string windows_size_str = std::to_string(windows.size());
-                    property_set("openfde.open_windows", windows_size_str.c_str());
+                    property_set("vendor.sys.open_windows", windows_size_str.c_str());
                 }
                 if (windows.find(LayerRawName) != windows.end()) {
                     window = windows[LayerRawName];
@@ -1785,7 +1785,7 @@ void X11Backend::resizeX11Windows(struct display* disp,
             continue;
         }
 
-        uint8_t alpha = (window->appID == "Openfde" || !mMultiWindows) ? 255 : 0;
+        uint8_t alpha = (window->appID == "Launcher" || !mMultiWindows) ? 255 : 0;
         snapshots.push_back(window_snapshot{
                 it->first,
                 window->appID,
@@ -1922,34 +1922,34 @@ Error X11Backend::getAttribute(Hwc2Display& display, hwc2_config_t config,
             return Error::None;
         }
         case Attribute::Width: {
-            if (property_get("persist.openfde.width_padding", property, nullptr) > 0)
+            if (property_get("persist.vendor.sys.width_padding", property, nullptr) > 0)
                 width -= atoi(property);
             // Only publish the built-in property when the active config is
             // queried. SurfaceFlinger enumerates every config to build the
             // resolution list in Settings; publishing unconditionally would
             // let the last enumerated preset (e.g. 1280x720) clobber the
-            // real resolution (1920x1080), leaving openfde.display_width
+            // real resolution (1920x1080), leaving vendor.sys.display_width
             // inconsistent with wm size.
             if (screen_config_is_active(display.isPrimary(), disp->active_config, (int)config)) {
                 if (disp->display_type == HWC_DISPLAY_PRIMARY) {
-                    property_set("openfde.display_width", std::to_string(width).c_str());
+                    property_set("vendor.sys.display_width", std::to_string(width).c_str());
                 } else {
-                    property_set("openfde.external_display_width", std::to_string(width).c_str());
+                    property_set("vendor.sys.ext_display_width", std::to_string(width).c_str());
                 }
             }
             *outValue = width;
             return Error::None;
         }
         case Attribute::Height: {
-            if (property_get("persist.openfde.height_padding", property, nullptr) > 0)
+            if (property_get("persist.vendor.sys.height_padding", property, nullptr) > 0)
                 height -= atoi(property);
             // Same as above: only publish for the active config so other
             // enumerated resolutions cannot clobber it.
             if (screen_config_is_active(display.isPrimary(), disp->active_config, (int)config)) {
                 if (disp->display_type == HWC_DISPLAY_PRIMARY) {
-                    property_set("openfde.display_height", std::to_string(height).c_str());
+                    property_set("vendor.sys.display_height", std::to_string(height).c_str());
                 } else {
-                    property_set("openfde.external_display_height", std::to_string(height).c_str());
+                    property_set("vendor.sys.ext_display_height", std::to_string(height).c_str());
                 }
             }
             *outValue = height;
@@ -2002,22 +2002,22 @@ Hwc2DumpState X11Backend::getDumpState(Hwc2Display& display) {
 void X11Backend::createInitialWindow(struct display* disp,
                                      std::map<std::string, struct window*>& windows) {
     const char* activeProp = disp->display_type == HWC_DISPLAY_EXTERNAL
-                                     ? "openfde1.active_apps"
-                                     : "openfde.active_apps";
+                                     ? "vendor.sys.active_apps_1"
+                                     : "vendor.sys.active_apps";
     if (mIsNvidia) {
         // NVIDIA 等第一帧有效画面出现后再建窗，否则会先闪一个全黑窗口。
         // 清掉上一次会话残留的路由属性。
         property_set(activeProp, "none");
-        property_set("openfde.open_windows", "0");
+        property_set("vendor.sys.open_windows", "0");
         return;
     }
 
-    auto first_window = create_window(disp, mUseSubsurface, "Openfde", "0",
+    auto first_window = create_window(disp, mUseSubsurface, "Launcher", "0",
                                       {0, 0, 0, 255}, mIsNvidia);
-    if (!property_get_bool("openfde.background_start", true)) {
-        windows["Openfde"] = first_window;
-        property_set(activeProp, "Openfde");
-        property_set("openfde.open_windows", "1");
+    if (!property_get_bool("vendor.sys.background_start", true)) {
+        windows["Launcher"] = first_window;
+        property_set(activeProp, "Launcher");
+        property_set("vendor.sys.open_windows", "1");
     } else {
         destroy_window(first_window, mIsNvidia);
     }
@@ -2235,8 +2235,8 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
         return -EINVAL;
     }
 
-    bool multi_windows = property_get_bool("persist.openfde.multi_windows", false);
-    bool use_subsurface = property_get_bool("persist.openfde.use_subsurface", false) || multi_windows;
+    bool multi_windows = property_get_bool("persist.vendor.sys.multi_windows", false);
+    bool use_subsurface = property_get_bool("persist.vendor.sys.use_subsurface", false) || multi_windows;
 
     bool is_nvidia = false;
     if (property_get("ro.hardware.gpu.model", property, "default") > 0) {
@@ -2246,17 +2246,17 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
         }
     }
     if (multi_windows) {
-        if (property_get("openfde.xmodifiers", property, "@im=fcitx") > 0) {
+        if (property_get("vendor.sys.xmodifiers", property, "@im=fcitx") > 0) {
             setenv("XMODIFIERS", property, 1);
         }
         // Init global state for compound text encoding.
         xcb_compound_text_init();
     }
 
-    if (property_get("openfde.xdg_runtime_dir", property, "/run/user/1000") > 0) {
+    if (property_get("vendor.sys.xdg_runtime", property, "/run/user/1000") > 0) {
         setenv("XDG_RUNTIME_DIR", property, 1);
     }
-    if (property_get("openfde.x11_display", property, ":0") > 0) {
+    if (property_get("vendor.sys.x11_display", property, ":0") > 0) {
         setenv("DISPLAY", property, 1);
     }
 

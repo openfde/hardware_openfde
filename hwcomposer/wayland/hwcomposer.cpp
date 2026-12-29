@@ -57,6 +57,7 @@
 #include "OpenfdeWindow.h"
 #include "egl-tools.h"
 #include "xdg-shell-client-protocol.h"
+#include "../drm/drm-hwc.h"
 
 #include <hidl/HidlTransportSupport.h>
 
@@ -117,7 +118,7 @@ class WaylandBackend : public Hwc2Backend {
     Error present(Hwc2Display& display) override;
     Hwc2DumpState getDumpState(Hwc2Display& display) override;
 
-    // Creates the initial "Openfde" window matching the desktop file
+    // Creates the initial "Launcher" window matching the desktop file
     void createInitialWindow();
 
     // Backend threads: wayland dispatch, window service and egl worker
@@ -187,8 +188,8 @@ bool WaylandBackend::applyCursorImage(Hwc2Display& /*display*/, Hwc2Layer& layer
     }
 
     wl_surface_commit(mDisplay->cursor_surface);
-    int32_t icon_hotspot_x = property_get_int32("fde.mouse_icon_hotspot_x", 5);
-    int32_t icon_hotspot_y = property_get_int32("fde.mouse_icon_hotspot_y", 5);
+    int32_t icon_hotspot_x = property_get_int32("vendor.sys.mouse_icon_hotspot_x", 5);
+    int32_t icon_hotspot_y = property_get_int32("vendor.sys.mouse_icon_hotspot_y", 5);
     if (mDisplay->pointer) {
         wl_pointer_set_cursor(mDisplay->pointer, mDisplay->serial,
                               mDisplay->cursor_surface, icon_hotspot_x, icon_hotspot_y);
@@ -520,7 +521,7 @@ Error WaylandBackend::present(Hwc2Display& display) {
     // Debounced: only after the surface size has been stable for 500ms.
     int64_t pending = mDisplay->target_request_ms.load();
     if (pending && mDevice && display.isPrimary() &&
-        property_get_bool("persist.openfde.auto_resolution", 1)) {
+        property_get_bool("persist.vendor.sys.auto_resolution", 1)) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         int64_t now = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 + 1;
@@ -568,31 +569,31 @@ Error WaylandBackend::present(Hwc2Display& display) {
     }
 
     /*
-     * In prop "persist.openfde.multi_windows" we detect HWC let SF rander layers
+     * In prop "persist.vendor.sys.multi_windows" we detect HWC let SF rander layers
      * And just show the target client layer (single windows mode) or
      * render each layers in wayland surface and subsurfaces.
-     * In prop "openfde.active_apps" we choose what to be shown in window
+     * In prop "vendor.sys.active_apps" we choose what to be shown in window
      * and here if HWC is in single mode we show the screen only if any task are in screen
      * and in multi windows mode we group layers with same task ID in a wayland window.
-     * And in prop "openfde.blacklist_apps" we select apps to not show in display.
+     * And in prop "vendor.sys.blacklist_apps" we select apps to not show in display.
      *
-     * "openfde.active_apps" prop can be:
+     * "vendor.sys.active_apps" prop can be:
      * "none": No windows
-     * "Openfde": Shows android screen in a single window
+     * "Launcher": Shows android screen in a single window
      * "AppID": Shows apps in related windows as explained above
      */
-    property_get("openfde.active_apps", property, "none");
+    property_get("vendor.sys.active_apps", property, "none");
     std::string active_apps = std::string(property);
-    property_get("openfde.blacklist_apps", property, "com.android.launcher3");
+    property_get("vendor.sys.blacklist_apps", property, "com.android.launcher3");
     std::string blacklist_apps = std::string(property);
     std::string single_layer_tid;
     std::string single_layer_aid;
 
-    if (active_apps != "Openfde" && !property_get_bool("openfde.background_start", true)) {
+    if (active_apps != "Launcher" && !property_get_bool("vendor.sys.background_start", true)) {
         for (auto* layer : layers) {
             if (layer->getName().rfind("BootAnimation#", 0) == 0) {
                 // force single window mode during boot animation
-                active_apps = "Openfde";
+                active_apps = "Launcher";
                 break;
             }
         }
@@ -607,10 +608,10 @@ Error WaylandBackend::present(Hwc2Display& display) {
         }
         mWindows.clear();
 
-        property_set("openfde.open_windows", "0");
+        property_set("vendor.sys.open_windows", "0");
         return Error::None;
-    } else if (active_apps == "Openfde") {
-        // Clear all open windows if there's any and just keep "Openfde"
+    } else if (active_apps == "Launcher") {
+        // Clear all open windows if there's any and just keep "Launcher"
         if (mWindows.find(active_apps) == mWindows.end() || !mWindows[active_apps]->isActive) {
             for (auto it = mWindows.begin(); it != mWindows.end(); it++) {
                 if (it->second) {
@@ -659,14 +660,14 @@ Error WaylandBackend::present(Hwc2Display& display) {
             }
             mWindows.clear();
 
-            property_set("openfde.open_windows", "0");
+            property_set("vendor.sys.open_windows", "0");
             return Error::None;
         }
         bool shouldCloseLeftover = true;
         for (auto it = mWindows.cbegin(); it != mWindows.cend();) {
             if (it->second) {
                 // This window is closed, but android is still showing leftover layers, we detect it here
-                if (!it->second->isActive || it->first == "Openfde") {
+                if (!it->second->isActive || it->first == "Launcher") {
                     for (auto* layer : layers) {
                         const std::string& layer_name = layer->getName();
                         if (layer_name.substr(0, 4) == "TID:") {
@@ -682,7 +683,7 @@ Error WaylandBackend::present(Hwc2Display& display) {
                         mWindows.erase(it++);
                         shouldCloseLeftover = true;
                         std::string windows_size_str = std::to_string(mWindows.size());
-                        property_set("openfde.open_windows", windows_size_str.c_str());
+                        property_set("vendor.sys.open_windows", windows_size_str.c_str());
                     } else
                         ++it;
                 } else
@@ -725,7 +726,7 @@ Error WaylandBackend::present(Hwc2Display& display) {
                     destroy_window(it->second);
                 mWindows.erase(it++);
                 std::string windows_size_str = std::to_string(mWindows.size());
-                property_set("openfde.open_windows", windows_size_str.c_str());
+                property_set("vendor.sys.open_windows", windows_size_str.c_str());
             } else {
                 ++it;
             }
@@ -741,12 +742,12 @@ Error WaylandBackend::present(Hwc2Display& display) {
                           int acquireFence) {
         struct window* window = NULL;
 
-        if (active_apps == "Openfde") {
+        if (active_apps == "Launcher") {
             // Show everything in a single window
             if (mWindows.find(active_apps) == mWindows.end()) {
                 mWindows[active_apps] = create_window(mDisplay, mUseSubsurface, active_apps, "0", {0, 0, 0, 255});
                 std::string windows_size_str = std::to_string(mWindows.size());
-                property_set("openfde.open_windows", windows_size_str.c_str());
+                property_set("vendor.sys.open_windows", windows_size_str.c_str());
             }
             window = mWindows[active_apps];
         } else if (!mMultiWindows) {
@@ -754,7 +755,7 @@ Error WaylandBackend::present(Hwc2Display& display) {
                 if (mWindows.find(single_layer_tid) == mWindows.end()) {
                     mWindows[single_layer_tid] = create_window(mDisplay, mUseSubsurface, single_layer_aid, single_layer_tid, {0, 0, 0, 255});
                     std::string windows_size_str = std::to_string(mWindows.size());
-                    property_set("openfde.open_windows", windows_size_str.c_str());
+                    property_set("vendor.sys.open_windows", windows_size_str.c_str());
                 }
                 window = mWindows[single_layer_tid];
             }
@@ -779,7 +780,7 @@ Error WaylandBackend::present(Hwc2Display& display) {
                     if (mWindows.find(layer_tid) == mWindows.end()) {
                         mWindows[layer_tid] = create_window(mDisplay, mUseSubsurface, layer_aid, layer_tid, {0, 0, 0, 0});
                         std::string windows_size_str = std::to_string(mWindows.size());
-                        property_set("openfde.open_windows", windows_size_str.c_str());
+                        property_set("vendor.sys.open_windows", windows_size_str.c_str());
                     }
                     if (mWindows.find(layer_tid) != mWindows.end())
                         window = mWindows[layer_tid];
@@ -841,7 +842,7 @@ Error WaylandBackend::present(Hwc2Display& display) {
                 if (mWindows.find(LayerRawName) == mWindows.end()) {
                     mWindows[LayerRawName] = create_window(mDisplay, mUseSubsurface, LayerRawName, "none", {0, 0, 0, 0});
                     std::string windows_size_str = std::to_string(mWindows.size());
-                    property_set("openfde.open_windows", windows_size_str.c_str());
+                    property_set("vendor.sys.open_windows", windows_size_str.c_str());
                 }
                 if (mWindows.find(LayerRawName) != mWindows.end())
                     window = mWindows[LayerRawName];
@@ -997,7 +998,7 @@ Error WaylandBackend::present(Hwc2Display& display) {
         mDisplay->geo_changed = false;
     }
 
-    if (!mMultiWindows && single_layer_tid.length() && active_apps != "Openfde") {
+    if (!mMultiWindows && single_layer_tid.length() && active_apps != "Launcher") {
         for (auto const& [layer_tid, window] : mWindows) {
             // Replace inactive app window buffer with snapshot in staged mode
             if (layer_tid != single_layer_tid && !window->snapshot_buffer) {
@@ -1129,27 +1130,27 @@ Error WaylandBackend::getAttribute(Hwc2Display& /*display*/, hwc2_config_t confi
             return Error::None;
         }
         case Attribute::Width: {
-            if (property_get("persist.openfde.width_padding", property, nullptr) > 0)
+            if (property_get("persist.vendor.sys.width_padding", property, nullptr) > 0)
                 width -= atoi(property);
             // Only publish the built-in property when the active config is
             // queried. SurfaceFlinger enumerates every config to build the
             // resolution list in Settings; publishing unconditionally would
             // let the last enumerated preset (e.g. 1280x720) clobber the
-            // real resolution (1920x1080), leaving openfde.display_width
+            // real resolution (1920x1080), leaving vendor.sys.display_width
             // inconsistent with wm size.
             if (screen_config_is_active(true, mDisplay->active_config, (int)config)) {
-                property_set("openfde.display_width", std::to_string(width).c_str());
+                property_set("vendor.sys.display_width", std::to_string(width).c_str());
             }
             *outValue = width;
             return Error::None;
         }
         case Attribute::Height: {
-            if (property_get("persist.openfde.height_padding", property, nullptr) > 0)
+            if (property_get("persist.vendor.sys.height_padding", property, nullptr) > 0)
                 height -= atoi(property);
             // Same as above: only publish for the active config so other
             // enumerated resolutions cannot clobber it.
             if (screen_config_is_active(true, mDisplay->active_config, (int)config)) {
-                property_set("openfde.display_height", std::to_string(height).c_str());
+                property_set("vendor.sys.display_height", std::to_string(height).c_str());
             }
             *outValue = height;
             return Error::None;
@@ -1233,11 +1234,11 @@ shutdown:
 }
 
 void WaylandBackend::createInitialWindow() {
-    auto first_window = create_window(mDisplay, mUseSubsurface, "Openfde", "0", {0, 0, 0, 255});
-    if (!property_get_bool("openfde.background_start", true)) {
-        mWindows["Openfde"] = first_window;
-        property_set("openfde.active_apps", "Openfde");
-        property_set("openfde.open_windows", "1");
+    auto first_window = create_window(mDisplay, mUseSubsurface, "Launcher", "0", {0, 0, 0, 255});
+    if (!property_get_bool("vendor.sys.background_start", true)) {
+        mWindows["Launcher"] = first_window;
+        property_set("vendor.sys.active_apps", "Launcher");
+        property_set("vendor.sys.open_windows", "1");
     } else {
         destroy_window(first_window);
     }
@@ -1274,13 +1275,19 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
         return -EINVAL;
     }
 
-    bool multi_windows = property_get_bool("persist.openfde.multi_windows", false);
-    bool use_subsurface = property_get_bool("persist.openfde.use_subsurface", false) || multi_windows;
+    if (property_get("vendor.sys.display_backend", property, "wayland") > 0 &&
+        strcmp(property, "drm") == 0) {
+        ALOGI("using direct DRM hwcomposer backend");
+        return openfde_drm_hwc_open(module, device);
+    }
 
-    if (property_get("openfde.xdg_runtime_dir", property, "/run/user/1000") > 0) {
+    bool multi_windows = property_get_bool("persist.vendor.sys.multi_windows", false);
+    bool use_subsurface = property_get_bool("persist.vendor.sys.use_subsurface", false) || multi_windows;
+
+    if (property_get("vendor.sys.xdg_runtime", property, "/run/user/1000") > 0) {
         setenv("XDG_RUNTIME_DIR", property, 1);
     }
-    if (property_get("openfde.wayland_display", property, "wayland-0") > 0) {
+    if (property_get("vendor.sys.wayland_display", property, "wayland-0") > 0) {
         setenv("WAYLAND_DISPLAY", property, 1);
     }
 

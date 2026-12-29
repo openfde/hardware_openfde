@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <atomic>
 
 namespace openfde {
 
@@ -107,6 +108,12 @@ class Hwc2Layer {
     HWC2::Transform transform() const { return mTransform; }
     uint32_t z() const { return mZ; }
     float planeAlpha() const { return mPlaneAlpha; }
+    HWC2::BlendMode blendMode() const { return mBlendMode; }
+    bool hasVisibleRegion() const { return !mVisibleRegion.empty(); }
+    const std::vector<hwc_rect_t>& visibleRegion() const { return mVisibleRegion; }
+    bool hasCursorPosition() const { return mCursorPositionSet.load(std::memory_order_acquire); }
+    int32_t cursorX() const { return mCursorX.load(std::memory_order_relaxed); }
+    int32_t cursorY() const { return mCursorY.load(std::memory_order_relaxed); }
 
     // Returns the acquire fence and transfers its ownership to the caller.
     int takeAcquireFence();
@@ -128,8 +135,9 @@ class Hwc2Layer {
     uint32_t mZ = 0;
     std::vector<hwc_rect_t> mVisibleRegion;
     std::vector<hwc_rect_t> mSurfaceDamage;
-    int32_t mCursorX = 0;
-    int32_t mCursorY = 0;
+    std::atomic<int32_t> mCursorX{0};
+    std::atomic<int32_t> mCursorY{0};
+    std::atomic<bool> mCursorPositionSet{false};
 
     std::string mName;
     handle_ext mHandleExt;
@@ -141,6 +149,11 @@ class Hwc2Layer {
 class Hwc2Backend {
   public:
     virtual ~Hwc2Backend() = default;
+
+    // Called from Hwc2Device's destructor before its members are torn down.
+    // Backends with background threads (e.g. DRM hotplug/event threads) must
+    // stop them here so they cannot call into a partially destroyed device.
+    virtual void shutdown() {}
 
     void setDevice(Hwc2Device* device) { mDevice = device; }
     Hwc2Device* getDevice() const { return mDevice; }
@@ -156,6 +169,17 @@ class Hwc2Backend {
     // Hwc2Display::requestCompositionChange() during validate().
     virtual HWC2::Error validate(Hwc2Display& display) = 0;
     virtual HWC2::Error present(Hwc2Display& display) = 0;
+    // Optional asynchronous hardware-cursor positioning between present calls.
+    virtual void setCursorPosition(Hwc2Display& /*display*/, Hwc2Layer& /*layer*/,
+                                   int32_t /*x*/, int32_t /*y*/) {}
+    // Optional backend-owned present fence. Returning >= 0 hands the
+    // fence fd to the client instead of the sw_sync present fence.
+    virtual int takePresentFence(Hwc2Display& /*display*/) { return -1; }
+    // Optional backend-owned release fence for a device-composited layer.
+    // Returning >= 0 hands the fence fd to the client; negative means no fence.
+    virtual int takeReleaseFence(Hwc2Display& /*display*/, hwc2_layer_t /*layer*/) {
+        return -1;
+    }
 
     virtual HWC2::Error setPowerMode(Hwc2Display& /*display*/,
                                      HWC2::PowerMode /*mode*/) {
@@ -335,6 +359,13 @@ class Hwc2Device : public hwc2_device_t {
     // backend data and reports the display to the client with a hotplug event.
     Hwc2Display* createExternalDisplay(void* backendData);
     HWC2::Error destroyExternalDisplay(hwc2_display_t displayId);
+    // Re-announces a live external display with a duplicate hotplug(true). SF
+    // treats it as a reconnect: the display keeps its id and token, and the
+    // attributes the backend now serves are re-read. Used for in-place mode
+    // changes (e.g. glasses 2D<->3D SBS switches) so apps caching the Display
+    // object keep working. The caller must have updated the backend data
+    // first. Serialized by stateMutex().
+    HWC2::Error refreshExternalDisplay(hwc2_display_t displayId);
 
     // Dynamic external display open/close/query, exposed through the
     // vendor.openfde.display HAL (V1_2). All calls are serialized by
@@ -383,8 +414,13 @@ class Hwc2Device : public hwc2_device_t {
 
     // Vsync clock, shared with the backend (e.g. wayland presentation
     // feedback updates the last vsync timestamp).
+    // The global setters keep the legacy behavior for single-display backends;
+    // the per-display overloads let multi-display backends (e.g. DRM) drive
+    // each display with its own period and flip timestamp.
     void setVsyncTimestamp(int64_t timestampNs);
+    void setVsyncTimestamp(hwc2_display_t displayId, int64_t timestampNs);
     void setVsyncPeriod(int32_t periodNs);
+    void setVsyncPeriod(hwc2_display_t displayId, int32_t periodNs);
     void setVsyncEnabled(hwc2_display_t displayId, bool enabled);
 
     // Creates a present fence on the sw_sync timeline.
@@ -465,6 +501,9 @@ class Hwc2Device : public hwc2_device_t {
     std::map<hwc2_display_t, bool> mVsyncEnabled;
     int32_t mVsyncPeriodNs = 1000 * 1000 * 1000 / 60;
     int64_t mLastVsyncNs = 0;
+    std::map<hwc2_display_t, int32_t> mVsyncPeriodNsByDisplay;
+    std::map<hwc2_display_t, int64_t> mLastVsyncNsByDisplay;
+    std::map<hwc2_display_t, int64_t> mNextVsyncNsByDisplay;
 
     pthread_t mExtensionThread{};
 

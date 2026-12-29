@@ -77,8 +77,10 @@ Error Hwc2Layer::setBuffer(buffer_handle_t buffer, int32_t acquireFence) {
 }
 
 Error Hwc2Layer::setCursorPosition(int32_t x, int32_t y) {
-    mCursorX = x;
-    mCursorY = y;
+    mCursorX.store(x, std::memory_order_relaxed);
+    mCursorY.store(y, std::memory_order_relaxed);
+    mCursorPositionSet.store(true, std::memory_order_release);
+    mDisplay.getDevice().backend().setCursorPosition(mDisplay, *this, x, y);
     return Error::None;
 }
 
@@ -319,9 +321,7 @@ Error Hwc2Display::getReleaseFences(uint32_t* outNumElements, hwc2_layer_t* outL
             continue;
         }
         outLayers[written] = pair.first;
-        // Explicit release fences are not supported, same as the HWC1
-        // implementation which always returned releaseFenceFd = -1.
-        outFences[written] = -1;
+        outFences[written] = mDevice.backend().takeReleaseFence(*this, pair.first);
         ++written;
     }
     return Error::None;
@@ -362,7 +362,8 @@ Error Hwc2Display::present(int32_t* outRetireFence) {
 
     mValidated = false;
     resetGeometryChanged();
-    *outRetireFence = mDevice.createPresentFence();
+    int presentFence = mDevice.backend().takePresentFence(*this);
+    *outRetireFence = presentFence >= 0 ? presentFence : mDevice.createPresentFence();
     return error;
 }
 
@@ -475,7 +476,7 @@ void Hwc2Backend::validateCursorLayers(Hwc2Display& display) {
         display.requestCompositionChange(*layer, HWC2::Composition::Device);
         foundCursorLayer = true;
 
-        const int64_t mouseIconAddr = property_get_int64("fde.mouse_icon_addr", 0);
+        const int64_t mouseIconAddr = property_get_int64("vendor.sys.mouse_icon_addr", 0);
         if (getCursorIconCache(display) != mouseIconAddr || forceCursorUpdate()) {
             setCursorIconCache(display, mouseIconAddr);
             applyCursorImage(display, *layer);
@@ -560,6 +561,12 @@ Hwc2Device::Hwc2Device(std::unique_ptr<Hwc2Backend> backend, void* primaryBacken
 }
 
 Hwc2Device::~Hwc2Device() {
+    // Let backends with background threads stop them before any member state
+    // is destroyed; the DRM backend's hotplug thread may otherwise call back
+    // into this device while it is being torn down.
+    if (mBackend) {
+        mBackend->shutdown();
+    }
     mVsyncThreadExit = true;
     if (mVsyncThread) {
         pthread_join(mVsyncThread, nullptr);
@@ -611,6 +618,14 @@ HWC2::Error Hwc2Device::destroyExternalDisplay(hwc2_display_t displayId) {
     // a display that is about to be disconnected and SurfaceFlinger floods
     // "onVsync failed for HWC display N: Invalid HWC display".
     setVsyncEnabled(displayId, false);
+    {
+        pthread_mutex_lock(&mVsyncLock);
+        mVsyncEnabled.erase(displayId);
+        mVsyncPeriodNsByDisplay.erase(displayId);
+        mLastVsyncNsByDisplay.erase(displayId);
+        mNextVsyncNsByDisplay.erase(displayId);
+        pthread_mutex_unlock(&mVsyncLock);
+    }
 
     void* backendData = it->second->backendData();
     mDisplays.erase(it);
@@ -626,6 +641,23 @@ HWC2::Error Hwc2Device::destroyExternalDisplay(hwc2_display_t displayId) {
     mBackend->destroyExternalDisplay(backendData);
 
     notifyExternalDisplayEvent(static_cast<int32_t>(ExternalDisplayEvent::kExternalDisplayClosed));
+    return Error::None;
+}
+
+HWC2::Error Hwc2Device::refreshExternalDisplay(hwc2_display_t displayId) {
+    std::lock_guard<std::recursive_mutex> lock(mStateMutex);
+
+    auto it = mDisplays.find(displayId);
+    if (it == mDisplays.end() || it->second->isPrimary()) {
+        return Error::BadDisplay;
+    }
+
+    // Attributes are served live from the backend, which the caller has
+    // already refreshed with the new mode. A duplicate hotplug(true) makes SF
+    // take the reconnect path (HWComposer::onHotplugConnect ->
+    // HotplugStatus::Reconnected): the display keeps its id and token and the
+    // new attributes are re-read, so no remove/re-add churn happens.
+    hotplugEvent(displayId, true);
     return Error::None;
 }
 
@@ -805,25 +837,52 @@ void Hwc2Device::setVsyncTimestamp(int64_t timestampNs) {
     pthread_mutex_unlock(&mVsyncLock);
 }
 
+void Hwc2Device::setVsyncTimestamp(hwc2_display_t displayId, int64_t timestampNs) {
+    pthread_mutex_lock(&mVsyncLock);
+    mLastVsyncNsByDisplay[displayId] = timestampNs;
+    // Re-align the synthetic vsync cadence of this display to the real flip
+    // timestamp, while leaving other displays untouched.
+    auto enabledIt = mVsyncEnabled.find(displayId);
+    if (enabledIt != mVsyncEnabled.end() && enabledIt->second) {
+        int64_t period = mVsyncPeriodNs;
+        auto pit = mVsyncPeriodNsByDisplay.find(displayId);
+        if (pit != mVsyncPeriodNsByDisplay.end() && pit->second > 0) {
+            period = pit->second;
+        }
+        if (period > 0) {
+            struct timespec rt;
+            if (clock_gettime(CLOCK_MONOTONIC, &rt) == 0) {
+                const int64_t now = (int64_t)rt.tv_sec * 1000000000LL + rt.tv_nsec;
+                const int64_t frames =
+                        (now >= timestampNs) ? ((now - timestampNs) / period + 1) : 1;
+                mNextVsyncNsByDisplay[displayId] = timestampNs + frames * period;
+            }
+        }
+    }
+    pthread_mutex_unlock(&mVsyncLock);
+}
+
 void Hwc2Device::setVsyncPeriod(int32_t periodNs) {
     pthread_mutex_lock(&mVsyncLock);
     mVsyncPeriodNs = periodNs;
     pthread_mutex_unlock(&mVsyncLock);
 }
 
-void Hwc2Device::setVsyncEnabled(hwc2_display_t displayId, bool enabled) {
+void Hwc2Device::setVsyncPeriod(hwc2_display_t displayId, int32_t periodNs) {
     pthread_mutex_lock(&mVsyncLock);
-    mVsyncEnabled[displayId] = enabled;
+    mVsyncPeriodNsByDisplay[displayId] = periodNs;
+    mNextVsyncNsByDisplay.erase(displayId);
     pthread_mutex_unlock(&mVsyncLock);
 }
 
-static long time_to_sleep_to_next_vsync(struct timespec* rt, uint64_t last_vsync_ns,
-                                        unsigned vsync_period_ns) {
-    uint64_t now = (uint64_t)rt->tv_sec * 1e9 + rt->tv_nsec;
-    uint64_t frames_since_last_vsync = (now - last_vsync_ns) / vsync_period_ns + 1;
-    uint64_t next_vsync = last_vsync_ns + frames_since_last_vsync * vsync_period_ns;
-
-    return next_vsync - now;
+void Hwc2Device::setVsyncEnabled(hwc2_display_t displayId, bool enabled) {
+    pthread_mutex_lock(&mVsyncLock);
+    mVsyncEnabled[displayId] = enabled;
+    // Recompute the next deadline from the current/global timestamp when a
+    // display toggles vsync, so a newly attached display does not inherit a
+    // stale deadline from a previous one.
+    mNextVsyncNsByDisplay.erase(displayId);
+    pthread_mutex_unlock(&mVsyncLock);
 }
 
 void* Hwc2Device::vsyncThreadEntry(void* data) {
@@ -834,60 +893,110 @@ void* Hwc2Device::vsyncThreadEntry(void* data) {
 void Hwc2Device::vsyncThread() {
     setpriority(PRIO_PROCESS, 0, HAL_PRIORITY_URGENT_DISPLAY);
 
+    constexpr int64_t kDefaultPeriodNs = 1000000000LL / 60;
+    constexpr int64_t kDueToleranceNs = 200000LL;  // 0.2 ms
+    constexpr int64_t kMinSleepNs = 500000LL;      // 0.5 ms
+    constexpr int64_t kMaxSleepNs = 100000000LL;   // 100 ms
+
     struct timespec rt;
-    if (clock_gettime(CLOCK_MONOTONIC, &rt) == -1) {
-        ALOGE("%s:%d error in vsync thread clock_gettime: %s", __FILE__, __LINE__,
-              strerror(errno));
-    }
-
-    struct timespec wait_time;
-    wait_time.tv_sec = 0;
-
-    pthread_mutex_lock(&mVsyncLock);
-    wait_time.tv_nsec = time_to_sleep_to_next_vsync(&rt, mLastVsyncNs, mVsyncPeriodNs);
-    pthread_mutex_unlock(&mVsyncLock);
-
-    while (!mVsyncThreadExit) {
-        int err = nanosleep(&wait_time, NULL);
-        if (err == -1) {
-            if (errno == EINTR) {
-                break;
-            }
-            ALOGE("error in vsync thread: %s", strerror(errno));
-            continue;
-        }
-
+    while (!mVsyncThreadExit.load()) {
         if (clock_gettime(CLOCK_MONOTONIC, &rt) == -1) {
             ALOGE("%s:%d error in vsync thread clock_gettime: %s", __FILE__, __LINE__,
                   strerror(errno));
+            usleep(10000);
+            continue;
         }
-        int64_t timestamp = (uint64_t)rt.tv_sec * 1e9 + rt.tv_nsec;
+        const int64_t now = (int64_t)rt.tv_sec * 1000000000LL + rt.tv_nsec;
+
+        std::vector<std::pair<hwc2_display_t, int64_t>> toFire;
+        int64_t sleepNs = kMaxSleepNs;
+        bool anyEnabled = false;
 
         pthread_mutex_lock(&mVsyncLock);
-        wait_time.tv_nsec = time_to_sleep_to_next_vsync(&rt, mLastVsyncNs, mVsyncPeriodNs);
-        std::vector<hwc2_display_t> enabledDisplays;
         for (const auto& pair : mVsyncEnabled) {
-            if (pair.second) {
-                enabledDisplays.push_back(pair.first);
+            if (!pair.second) {
+                continue;
+            }
+            anyEnabled = true;
+            const hwc2_display_t displayId = pair.first;
+
+            int64_t period = mVsyncPeriodNs;
+            auto pit = mVsyncPeriodNsByDisplay.find(displayId);
+            if (pit != mVsyncPeriodNsByDisplay.end() && pit->second > 0) {
+                period = pit->second;
+            }
+            if (period <= 0) {
+                period = kDefaultPeriodNs;
+            }
+
+            auto nextIt = mNextVsyncNsByDisplay.find(displayId);
+            if (nextIt == mNextVsyncNsByDisplay.end()) {
+                int64_t last = mLastVsyncNs;
+                auto lit = mLastVsyncNsByDisplay.find(displayId);
+                if (lit != mLastVsyncNsByDisplay.end() && lit->second > 0) {
+                    last = lit->second;
+                }
+                if (last <= 0 || last > now) {
+                    last = now;
+                }
+                const int64_t frames =
+                        (now >= last) ? ((now - last) / period + 1) : 1;
+                nextIt = mNextVsyncNsByDisplay
+                                 .emplace(displayId, last + frames * period)
+                                 .first;
+            }
+
+            const int64_t nextVsync = nextIt->second;
+            if (nextVsync <= now + kDueToleranceNs) {
+                toFire.emplace_back(displayId, now);
+                int64_t newNext = nextVsync + period;
+                while (newNext <= now + kDueToleranceNs) {
+                    newNext += period;
+                }
+                nextIt->second = newNext;
+            } else {
+                const int64_t wait = nextVsync - now;
+                if (wait < sleepNs) {
+                    sleepNs = wait;
+                }
             }
         }
         pthread_mutex_unlock(&mVsyncLock);
 
-        CallbackInfo callback;
-        {
-            std::lock_guard<std::recursive_mutex> lock(mStateMutex);
-            auto callbackIt = mCallbacks.find(Callback::Vsync);
-            if (callbackIt != mCallbacks.end()) {
-                callback = callbackIt->second;
-            }
-        }
-
-        if (callback.pointer == nullptr) {
+        if (!anyEnabled) {
+            usleep(10000);
             continue;
         }
-        auto vsync = reinterpret_cast<HWC2_PFN_VSYNC>(callback.pointer);
-        for (auto displayId : enabledDisplays) {
-            vsync(callback.data, displayId, timestamp);
+
+        if (!toFire.empty()) {
+            CallbackInfo callback;
+            {
+                std::lock_guard<std::recursive_mutex> lock(mStateMutex);
+                auto callbackIt = mCallbacks.find(Callback::Vsync);
+                if (callbackIt != mCallbacks.end()) {
+                    callback = callbackIt->second;
+                }
+            }
+            if (callback.pointer != nullptr) {
+                auto vsync = reinterpret_cast<HWC2_PFN_VSYNC>(callback.pointer);
+                for (const auto& item : toFire) {
+                    vsync(callback.data, item.first, item.second);
+                }
+            }
+            // Loop again right away so the next deadline of every display is
+            // recomputed without an extra sleep.
+            continue;
+        }
+
+        if (sleepNs < kMinSleepNs) {
+            sleepNs = kMinSleepNs;
+        }
+        struct timespec wait_time;
+        wait_time.tv_sec = sleepNs / 1000000000LL;
+        wait_time.tv_nsec = sleepNs % 1000000000LL;
+        if (nanosleep(&wait_time, nullptr) == -1 && errno == EINTR &&
+            !mVsyncThreadExit.load()) {
+            continue;
         }
     }
 }
