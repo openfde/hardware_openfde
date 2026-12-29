@@ -475,11 +475,10 @@ void Hwc2Backend::validateCursorLayers(Hwc2Display& display) {
         display.requestCompositionChange(*layer, HWC2::Composition::Device);
         foundCursorLayer = true;
 
-        const int64_t mouseIconAddr = property_get_int64("fde.mouse_icon_addr", 0);
-        if (getCursorIconCache(display) != mouseIconAddr || forceCursorUpdate()) {
-            setCursorIconCache(display, mouseIconAddr);
-            applyCursorImage(display, *layer);
-        }
+        // Cursor buffer rebuild / 60 extra refreshes / throttle are handled
+        // inside applyCursorImage() as in a3ede50, which kept cursor shapes
+        // accurate; skipCursorLayerInPresent() keeps it off the main surface.
+        applyCursorImage(display, *layer);
     }
 
     if (!foundCursorLayer && getCursorIconCache(display) != -1) {

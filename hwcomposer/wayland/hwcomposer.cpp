@@ -135,6 +135,7 @@ class WaylandBackend : public Hwc2Backend {
                                   struct window* window, bool multi);
     bool applyCursorImage(Hwc2Display& display, Hwc2Layer& layer) override;
     void hideCursorImage(Hwc2Display& display) override;
+    void eraseCursorLayerBuffer(buffer_handle_t handle);
     int64_t getCursorIconCache(Hwc2Display& display) override;
     void setCursorIconCache(Hwc2Display& display, int64_t addr) override;
 
@@ -160,9 +161,34 @@ static void setupViewportDestination(wp_viewport* viewport, hwc_rect_t frame,
             fmax(1, ceil((frame.bottom - frame.top) * display->aosp_to_wl_scale_y)));
 }
 
+void WaylandBackend::eraseCursorLayerBuffer(buffer_handle_t handle) {
+    auto it = mDisplay->buffer_map.find(handle);
+    if (it != mDisplay->buffer_map.end()) {
+        destroy_buffer(it->second);
+        mDisplay->buffer_map.erase(it);
+    }
+}
+
 bool WaylandBackend::applyCursorImage(Hwc2Display& /*display*/, Hwc2Layer& layer) {
     if (!mDisplay->cursor_surface) {
         return false;
+    }
+
+    /*
+     * To update the wayland cursor, the fde.mouse_icon_addr system property was introduced.
+     * When the internal mouse shape changes, its value will change accordingly.
+     * Its value is set by SpriteController and PointerController.
+     */
+    int64_t mouse_icon_addr = property_get_int64("fde.mouse_icon_addr", 0);
+    if (mDisplay->mouse_icon_addr != mouse_icon_addr) {
+        mDisplay->mouse_icon_addr = mouse_icon_addr;
+        mDisplay->additional_refresh_cursor_times = 0;
+        eraseCursorLayerBuffer(layer.buffer());
+    } else {
+        if (mDisplay->additional_refresh_cursor_times > 60) {
+            return true;
+        }
+        eraseCursorLayerBuffer(layer.buffer());
     }
 
     struct buffer* buf = getWlBuffer(layer.buffer(), layer.getHandleExt(),
@@ -193,6 +219,8 @@ bool WaylandBackend::applyCursorImage(Hwc2Display& /*display*/, Hwc2Layer& layer
         wl_pointer_set_cursor(mDisplay->pointer, mDisplay->serial,
                               mDisplay->cursor_surface, icon_hotspot_x, icon_hotspot_y);
     }
+    mDisplay->additional_refresh_cursor_times++;
+
     return true;
 }
 
